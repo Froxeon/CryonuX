@@ -1,0 +1,660 @@
+#if defined(_MSC_VER) && !defined(_CRT_SECURE_NO_WARNINGS)
+#define _CRT_SECURE_NO_WARNINGS // 截图只写本地 BMP
+#endif
+
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#define UNICODE
+#define _UNICODE
+
+#include <windows.h>
+
+#include <cmath>
+#include <cstdlib>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <vector>
+
+#include "cryo/dynamics/MassProperties.h"
+#include "cryo/world/Scene2.h"
+
+namespace
+{
+
+using cryo::Scalar;
+using cryo::Vec2;
+
+constexpr int kWindowWidth = 1100;
+constexpr int kWindowHeight = 720;
+constexpr Scalar kPixelsPerMeter = Scalar(62);
+constexpr int kOriginScreenX = kWindowWidth / 2;
+constexpr int kGroundMargin = 120;
+constexpr int kDemoCount = 4;
+
+int toScreenX(Scalar x)
+{
+    return kOriginScreenX + static_cast<int>(x * kPixelsPerMeter);
+}
+
+int toScreenY(Scalar y)
+{
+    return kWindowHeight - kGroundMargin - static_cast<int>(y * kPixelsPerMeter);
+}
+
+const char* kDemoNames[kDemoCount] = {"box stack (sleeping)", "pyramid", "friction ramp", "restitution balls"};
+
+struct Item
+{
+    cryo::BodyHandle body;
+    cryo::Shape shape;
+    COLORREF fill;
+};
+
+COLORREF dim(COLORREF color, double factor)
+{
+    const int red = static_cast<int>(GetRValue(color) * factor);
+    const int green = static_cast<int>(GetGValue(color) * factor);
+    const int blue = static_cast<int>(GetBValue(color) * factor);
+    return RGB(red, green, blue);
+}
+
+/// 求解器实验室：驱动 Scene2（动力学 + 碰撞 + 求解 + 休眠），把稳定性和休眠状态画出来。
+class Lab
+{
+public:
+    Lab() : m_scene(std::make_unique<cryo::Scene2>()) { load(1); }
+
+    void load(int demo)
+    {
+        m_demo = demo < 1 ? 1 : (demo > kDemoCount ? kDemoCount : demo);
+        m_scene = std::make_unique<cryo::Scene2>();
+        m_scene->enableSleeping = true;
+        m_items.clear();
+        m_time = Scalar(0);
+
+        switch (m_demo)
+        {
+        case 1:
+            buildStack();
+            break;
+        case 2:
+            buildPyramid();
+            break;
+        case 3:
+            buildFrictionRamp();
+            break;
+        default:
+            buildRestitutionBalls();
+            break;
+        }
+    }
+
+    void step(Scalar dt)
+    {
+        m_scene->step(dt);
+        m_time += dt;
+    }
+
+    /// 固定子步推进，headless 与截图用，结果可复现。
+    void advance(int steps, Scalar h)
+    {
+        for (int i = 0; i < steps; ++i)
+        {
+            m_scene->subStep(h);
+            m_time += h;
+        }
+    }
+
+    void draw(HDC dc);
+
+    int demoIndex() const { return m_demo; }
+    const char* demoName() const { return kDemoNames[m_demo - 1]; }
+    cryo::Scene2& scene() { return *m_scene; }
+
+private:
+    cryo::BodyHandle addShape(const Vec2& position,
+                              Scalar angle,
+                              const cryo::Shape& shape,
+                              cryo::BodyType type,
+                              Scalar mass,
+                              Scalar inertia,
+                              Scalar friction,
+                              Scalar restitution,
+                              COLORREF fill)
+    {
+        cryo::BodyDef2 def;
+        def.type = type;
+        def.transform.position = position;
+        def.transform.rotation = cryo::Rotation2(angle);
+        def.friction = friction;
+        def.restitution = restitution;
+        if (type == cryo::BodyType::Dynamic)
+        {
+            def.massData.mass = mass;
+            def.massData.localInertia = cryo::Inertia2::fromValue(inertia);
+        }
+
+        const cryo::BodyHandle handle = m_scene->createBody(def);
+        m_scene->setShape(handle, shape);
+        m_items.push_back(Item{handle, shape, fill});
+        return handle;
+    }
+
+    cryo::BodyHandle addBox(const Vec2& position,
+                            Scalar angle,
+                            Scalar halfWidth,
+                            Scalar halfHeight,
+                            Scalar friction,
+                            Scalar restitution,
+                            COLORREF fill)
+    {
+        const Scalar width = Scalar(2) * halfWidth;
+        const Scalar height = Scalar(2) * halfHeight;
+        const Scalar mass = width * height * Scalar(100);
+        const Scalar inertia = mass * (width * width + height * height) / Scalar(12);
+        return addShape(position, angle, cryo::Shape::makeBox(halfWidth, halfHeight), cryo::BodyType::Dynamic,
+                        mass, inertia, friction, restitution, fill);
+    }
+
+    cryo::BodyHandle addBall(const Vec2& position,
+                             Scalar radius,
+                             Scalar friction,
+                             Scalar restitution,
+                             COLORREF fill)
+    {
+        const Scalar mass = cryo::kPi * radius * radius * Scalar(100);
+        const Scalar inertia = Scalar(0.5) * mass * radius * radius;
+        return addShape(position, Scalar(0), cryo::Shape::makeCircle(radius), cryo::BodyType::Dynamic, mass,
+                        inertia, friction, restitution, fill);
+    }
+
+    void addGround(Scalar halfWidth)
+    {
+        addShape(Vec2(0, Scalar(-0.5)), Scalar(0), cryo::Shape::makeBox(halfWidth, Scalar(0.5)),
+                 cryo::BodyType::Static, Scalar(0), Scalar(0), Scalar(0.6), Scalar(0), RGB(62, 70, 86));
+    }
+
+    /// 十层箱塔：静置后整塔入睡，画面上的颜色会变暗。
+    void buildStack()
+    {
+        addGround(Scalar(8));
+
+        const COLORREF palette[3] = {RGB(88, 148, 220), RGB(240, 176, 92), RGB(190, 120, 210)};
+        for (int i = 0; i < 10; ++i)
+        {
+            addBox(Vec2(Scalar(0), Scalar(0.4) + Scalar(0.8) * Scalar(i)), Scalar(0), Scalar(0.4), Scalar(0.4),
+                   Scalar(0.6), Scalar(0), palette[i % 3]);
+        }
+    }
+
+    /// 六层金字塔：越靠下承受的载荷越大，是检验迭代次数够不够的经典场景。
+    void buildPyramid()
+    {
+        addGround(Scalar(8));
+
+        const int layers = 6;
+        for (int layer = 0; layer < layers; ++layer)
+        {
+            const int count = layers - layer;
+            for (int i = 0; i < count; ++i)
+            {
+                const Scalar x = (Scalar(i) - Scalar(count - 1) * Scalar(0.5)) * Scalar(1.02);
+                const Scalar y = Scalar(0.5) + Scalar(layer) * Scalar(1.0);
+                addBox(Vec2(x, y), Scalar(0), Scalar(0.5), Scalar(0.5), Scalar(0.7), Scalar(0),
+                       layer % 2 == 0 ? RGB(120, 190, 230) : RGB(96, 160, 210));
+            }
+        }
+    }
+
+    /// 同一条 30° 斜坡上放三个不同摩擦系数的箱子：0.2 会滑到坡底，0.5 滑得慢，0.9 完全不动。
+    /// 坡底接一条地面，滑下来的箱子会落到地面上再靠摩擦停住，不会一直往下掉。
+    void buildFrictionRamp()
+    {
+        const Scalar angle = Scalar(30) * cryo::kPi / Scalar(180);
+        const cryo::Rotation2 rotation(angle);
+        const Vec2 base = Vec2(Scalar(0), Scalar(1.85)); // 坡面过这个点，低端的下沿正好落在地面上
+        const Vec2 rampCenter = base - rotation.rotate(Vec2(Scalar(0), Scalar(0.4)));
+
+        addShape(Vec2(Scalar(0), Scalar(-0.5)), Scalar(0), cryo::Shape::makeBox(Scalar(11), Scalar(0.5)),
+                 cryo::BodyType::Static, Scalar(0), Scalar(0), Scalar(0.6), Scalar(0), RGB(62, 70, 86));
+
+        addShape(rampCenter, angle, cryo::Shape::makeBox(Scalar(3), Scalar(0.4)), cryo::BodyType::Static,
+                 Scalar(0), Scalar(0), Scalar(0.6), Scalar(0), RGB(74, 84, 102));
+
+        const Vec2 normal = rotation.rotate(Vec2(Scalar(0), Scalar(1)));
+        const Vec2 tangent = rotation.rotate(Vec2(Scalar(1), Scalar(0)));
+        const Scalar frictions[3] = {Scalar(0.2), Scalar(0.5), Scalar(0.9)};
+        const COLORREF fills[3] = {RGB(235, 120, 120), RGB(235, 180, 90), RGB(130, 210, 150)};
+
+        for (int i = 0; i < 3; ++i)
+        {
+            const Vec2 along = tangent * (Scalar(i - 1) * Scalar(1.6));
+            const Vec2 position = base + along + normal * Scalar(0.41);
+            addBox(position, angle, Scalar(0.4), Scalar(0.4), frictions[i], Scalar(0), fills[i]);
+        }
+    }
+
+    /// 三个恢复系数不同的球：0.1 基本不弹、0.5 弹一半、0.9 弹回接近原高度。
+    void buildRestitutionBalls()
+    {
+        addGround(Scalar(8));
+
+        const Scalar restitutions[3] = {Scalar(0.1), Scalar(0.5), Scalar(0.9)};
+        const COLORREF fills[3] = {RGB(235, 120, 120), RGB(235, 190, 100), RGB(140, 210, 170)};
+
+        for (int i = 0; i < 3; ++i)
+        {
+            addBall(Vec2(Scalar(i - 1) * Scalar(2.4), Scalar(5.5)), Scalar(0.45), Scalar(0.4), restitutions[i],
+                    fills[i]);
+        }
+    }
+
+    void drawShape(HDC dc, const Item& item, const cryo::Body2& body) const;
+    void drawContacts(HDC dc) const;
+
+    std::unique_ptr<cryo::Scene2> m_scene;
+    std::vector<Item> m_items;
+    int m_demo{1};
+    Scalar m_time{0};
+};
+
+void Lab::drawShape(HDC dc, const Item& item, const cryo::Body2& body) const
+{
+    const double factor = body.awake ? 1.0 : 0.45;
+    HBRUSH brush = CreateSolidBrush(dim(item.fill, factor));
+    HPEN pen = CreatePen(PS_SOLID, 2, body.awake ? RGB(228, 236, 248) : RGB(120, 132, 150));
+    HGDIOBJ oldBrush = SelectObject(dc, brush);
+    HGDIOBJ oldPen = SelectObject(dc, pen);
+
+    if (item.shape.type == cryo::ShapeType::Circle)
+    {
+        const Vec2 center = body.transform.position;
+        const int cx = toScreenX(center.data[0]);
+        const int cy = toScreenY(center.data[1]);
+        const int radius = static_cast<int>(item.shape.circle.radius * kPixelsPerMeter);
+        Ellipse(dc, cx - radius, cy - radius, cx + radius, cy + radius);
+
+        // 画一条半径线，否则滚动看不出角速度
+        MoveToEx(dc, cx, cy, nullptr);
+        LineTo(dc, toScreenX(center.data[0] + std::cos(body.transform.rotation.angle) * item.shape.circle.radius),
+               toScreenY(center.data[1] + std::sin(body.transform.rotation.angle) * item.shape.circle.radius));
+    }
+    else
+    {
+        const cryo::ConvexPolygon& polygon = item.shape.polygon;
+        POINT points[cryo::ConvexPolygon::kMaxVertices];
+        for (int i = 0; i < polygon.count; ++i)
+        {
+            const Vec2 world = body.transform.transformPoint(polygon.vertices[i]);
+            points[i].x = toScreenX(world.data[0]);
+            points[i].y = toScreenY(world.data[1]);
+        }
+        Polygon(dc, points, polygon.count);
+    }
+
+    SelectObject(dc, oldPen);
+    SelectObject(dc, oldBrush);
+    DeleteObject(pen);
+    DeleteObject(brush);
+}
+
+void Lab::drawContacts(HDC dc) const
+{
+    for (const cryo::Manifold& manifold : m_scene->collision().manifolds())
+    {
+        const cryo::Body2* bodyA =
+            m_scene->getBody(cryo::BodyHandle{manifold.a.index, manifold.a.generation});
+        if (bodyA == nullptr)
+        {
+            continue;
+        }
+
+        for (int i = 0; i < manifold.pointCount; ++i)
+        {
+            const Vec2 point = bodyA->transform.transformPoint(manifold.points[i].localAnchorA);
+            const int cx = toScreenX(point.data[0]);
+            const int cy = toScreenY(point.data[1]);
+
+            HBRUSH brush = CreateSolidBrush(RGB(250, 90, 90));
+            HPEN pen = CreatePen(PS_SOLID, 1, RGB(255, 200, 200));
+            HGDIOBJ oldBrush = SelectObject(dc, brush);
+            HGDIOBJ oldPointPen = SelectObject(dc, pen);
+            Ellipse(dc, cx - 3, cy - 3, cx + 3, cy + 3);
+            SelectObject(dc, oldPointPen);
+            SelectObject(dc, oldBrush);
+            DeleteObject(pen);
+            DeleteObject(brush);
+        }
+    }
+}
+
+void Lab::draw(HDC dc)
+{
+    RECT background{0, 0, kWindowWidth, kWindowHeight};
+    HBRUSH backgroundBrush = CreateSolidBrush(RGB(26, 30, 38));
+    FillRect(dc, &background, backgroundBrush);
+    DeleteObject(backgroundBrush);
+
+    HPEN groundPen = CreatePen(PS_SOLID, 1, RGB(52, 60, 74));
+    HGDIOBJ oldPen = SelectObject(dc, groundPen);
+    MoveToEx(dc, 0, toScreenY(Scalar(0)), nullptr);
+    LineTo(dc, kWindowWidth, toScreenY(Scalar(0)));
+    SelectObject(dc, oldPen);
+    DeleteObject(groundPen);
+
+    for (const Item& item : m_items)
+    {
+        const cryo::Body2* body = m_scene->getBody(item.body);
+        if (body == nullptr)
+        {
+            continue;
+        }
+        drawShape(dc, item, *body);
+    }
+
+    drawContacts(dc);
+
+    char buffer[256];
+    std::snprintf(buffer, sizeof(buffer), "demo %d/%d : %s      t = %.2f s", m_demo, kDemoCount, demoName(),
+                  static_cast<double>(m_time));
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, RGB(214, 222, 234));
+    TextOutA(dc, 16, 14, buffer, static_cast<int>(std::strlen(buffer)));
+
+    const cryo::ContactSolver::Stats& stats = m_scene->solver().stats();
+    const int sleeping = m_scene->sleepManager().sleepingCount(m_scene->world());
+
+    std::snprintf(buffer, sizeof(buffer),
+                  "bodies %d   awake %d   sleeping %d   islands %d   contacts %d", m_scene->bodyCount(),
+                  m_scene->awakeBodyCount(), sleeping, m_scene->sleepManager().lastIslandCount(),
+                  m_scene->contactPointCount());
+    SetTextColor(dc, RGB(180, 190, 206));
+    TextOutA(dc, 16, 34, buffer, static_cast<int>(std::strlen(buffer)));
+
+    std::snprintf(buffer, sizeof(buffer),
+                  "constraints %d   max penetration %.1f mm   normal impulse %.3f   KE %.4f J", stats.constraints,
+                  static_cast<double>(stats.maxPenetration * Scalar(1000)),
+                  static_cast<double>(stats.totalNormalImpulse), static_cast<double>(m_scene->kineticEnergy()));
+    SetTextColor(dc, RGB(150, 160, 176));
+    TextOutA(dc, 16, 54, buffer, static_cast<int>(std::strlen(buffer)));
+
+    const char* hint = "1-4: switch demo   Space: pause   S: single step   R: reset   Esc: quit";
+    SetTextColor(dc, RGB(110, 118, 132));
+    TextOutA(dc, 16, kWindowHeight - 28, hint, static_cast<int>(std::strlen(hint)));
+}
+
+Lab* gLab = nullptr;
+bool gPaused = false;
+bool gForceRedraw = false;
+
+LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
+{
+    switch (message)
+    {
+    case WM_DESTROY:
+        PostQuitMessage(0);
+        return 0;
+    case WM_KEYDOWN:
+        if (wParam == VK_ESCAPE)
+        {
+            PostQuitMessage(0);
+            return 0;
+        }
+        if (gLab != nullptr && wParam >= '1' && wParam <= '1' + kDemoCount - 1)
+        {
+            gLab->load(static_cast<int>(wParam - '0'));
+            gForceRedraw = true;
+            return 0;
+        }
+        if (gLab != nullptr && wParam == 'R')
+        {
+            gLab->load(gLab->demoIndex());
+            gForceRedraw = true;
+            return 0;
+        }
+        if (gLab != nullptr && wParam == VK_SPACE)
+        {
+            gPaused = !gPaused;
+            return 0;
+        }
+        if (gLab != nullptr && wParam == 'S')
+        {
+            gLab->advance(1, Scalar(1) / Scalar(120));
+            gForceRedraw = true;
+            return 0;
+        }
+        break;
+    default:
+        break;
+    }
+    return DefWindowProcW(hwnd, message, wParam, lParam);
+}
+
+double nowSeconds()
+{
+    LARGE_INTEGER counter;
+    LARGE_INTEGER frequency;
+    QueryPerformanceCounter(&counter);
+    QueryPerformanceFrequency(&frequency);
+    return static_cast<double>(counter.QuadPart) / static_cast<double>(frequency.QuadPart);
+}
+
+int runHeadless(int steps)
+{
+    const Scalar h = Scalar(1) / Scalar(120);
+
+    for (int demo = 1; demo <= kDemoCount; ++demo)
+    {
+        Lab lab;
+        lab.load(demo);
+        lab.advance(steps, h);
+
+        cryo::Scene2& scene = lab.scene();
+        std::printf("demo %d (%s) after %d steps (%.2f s)\n", demo, lab.demoName(), steps,
+                    static_cast<double>(steps) * static_cast<double>(h));
+        std::printf("  bodies %d   awake %d   sleeping %d   islands %d\n", scene.bodyCount(),
+                    scene.awakeBodyCount(), scene.sleepManager().sleepingCount(scene.world()),
+                    scene.sleepManager().lastIslandCount());
+        std::printf("  contacts %d   max penetration %.2f mm   kinetic energy %.6f J\n",
+                    scene.contactPointCount(), static_cast<double>(scene.solver().stats().maxPenetration * Scalar(1000)),
+                    static_cast<double>(scene.kineticEnergy()));
+    }
+    return 0;
+}
+
+bool writeBmp(const char* path, const void* pixels, int width, int height)
+{
+    const int rowBytes = width * 4;
+    const int imageBytes = rowBytes * height;
+
+    BITMAPFILEHEADER fileHeader{};
+    fileHeader.bfType = 0x4D42;
+    fileHeader.bfOffBits = static_cast<DWORD>(sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER));
+    fileHeader.bfSize = static_cast<DWORD>(fileHeader.bfOffBits + imageBytes);
+
+    BITMAPINFOHEADER infoHeader{};
+    infoHeader.biSize = sizeof(BITMAPINFOHEADER);
+    infoHeader.biWidth = width;
+    infoHeader.biHeight = -height;
+    infoHeader.biPlanes = 1;
+    infoHeader.biBitCount = 32;
+    infoHeader.biCompression = BI_RGB;
+    infoHeader.biSizeImage = static_cast<DWORD>(imageBytes);
+
+    FILE* file = std::fopen(path, "wb");
+    if (file == nullptr)
+    {
+        return false;
+    }
+
+    std::fwrite(&fileHeader, sizeof(fileHeader), 1, file);
+    std::fwrite(&infoHeader, sizeof(infoHeader), 1, file);
+    std::fwrite(pixels, static_cast<std::size_t>(imageBytes), 1, file);
+    std::fclose(file);
+    return true;
+}
+
+int runScreenshot(const char* path, int demo, int steps)
+{
+    Lab lab;
+    lab.load(demo);
+    lab.advance(steps, Scalar(1) / Scalar(120));
+
+    BITMAPINFO bitmapInfo{};
+    bitmapInfo.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bitmapInfo.bmiHeader.biWidth = kWindowWidth;
+    bitmapInfo.bmiHeader.biHeight = -kWindowHeight;
+    bitmapInfo.bmiHeader.biPlanes = 1;
+    bitmapInfo.bmiHeader.biBitCount = 32;
+    bitmapInfo.bmiHeader.biCompression = BI_RGB;
+
+    void* pixels = nullptr;
+    HDC dc = CreateCompatibleDC(nullptr);
+    HBITMAP bitmap = CreateDIBSection(dc, &bitmapInfo, DIB_RGB_COLORS, &pixels, nullptr, 0);
+    if (bitmap == nullptr || pixels == nullptr)
+    {
+        std::printf("CreateDIBSection failed\n");
+        return 1;
+    }
+
+    HGDIOBJ oldBitmap = SelectObject(dc, bitmap);
+    lab.draw(dc);
+    SelectObject(dc, oldBitmap);
+
+    const bool ok = writeBmp(path, pixels, kWindowWidth, kWindowHeight);
+
+    DeleteObject(bitmap);
+    DeleteDC(dc);
+
+    std::printf("screenshot demo %d after %d steps -> %s : %s\n", demo, steps, path, ok ? "ok" : "failed");
+    return ok ? 0 : 1;
+}
+
+int runWindowed(int demo)
+{
+    Lab lab;
+    lab.load(demo);
+    gLab = &lab;
+
+    WNDCLASSEXW windowClass{};
+    windowClass.cbSize = sizeof(windowClass);
+    windowClass.style = CS_HREDRAW | CS_VREDRAW;
+    windowClass.lpfnWndProc = windowProc;
+    windowClass.hInstance = GetModuleHandleW(nullptr);
+    windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    windowClass.lpszClassName = L"CryonuxSolverLab";
+
+    if (RegisterClassExW(&windowClass) == 0)
+    {
+        std::printf("RegisterClassExW failed\n");
+        return 1;
+    }
+
+    HWND window = CreateWindowExW(0, windowClass.lpszClassName, L"Cryonux solver lab", WS_OVERLAPPEDWINDOW,
+                                  CW_USEDEFAULT, CW_USEDEFAULT, kWindowWidth + 16, kWindowHeight + 39, nullptr,
+                                  nullptr, windowClass.hInstance, nullptr);
+    if (window == nullptr)
+    {
+        std::printf("CreateWindowExW failed\n");
+        return 1;
+    }
+
+    ShowWindow(window, SW_SHOW);
+
+    HDC windowDc = GetDC(window);
+    HDC backDc = CreateCompatibleDC(windowDc);
+    HBITMAP backBitmap = CreateCompatibleBitmap(windowDc, kWindowWidth, kWindowHeight);
+    HGDIOBJ oldBitmap = SelectObject(backDc, backBitmap);
+
+    double previous = nowSeconds();
+    bool running = true;
+    int renderedFrames = 0;
+
+    while (running)
+    {
+        MSG message;
+        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE) != 0)
+        {
+            if (message.message == WM_QUIT)
+            {
+                running = false;
+            }
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+        if (!running)
+        {
+            break;
+        }
+
+        const double current = nowSeconds();
+        const double frameTime = current - previous;
+        previous = current;
+
+        if (!gPaused)
+        {
+            const Scalar dt = static_cast<Scalar>(frameTime > 0.1 ? 0.1 : frameTime);
+            lab.step(dt);
+            gForceRedraw = true;
+        }
+
+        if (gForceRedraw)
+        {
+            lab.draw(backDc);
+            BitBlt(windowDc, 0, 0, kWindowWidth, kWindowHeight, backDc, 0, 0, SRCCOPY);
+            ++renderedFrames;
+            gForceRedraw = false;
+        }
+
+        Sleep(8);
+    }
+
+    SelectObject(backDc, oldBitmap);
+    DeleteObject(backBitmap);
+    DeleteDC(backDc);
+    ReleaseDC(window, windowDc);
+    return renderedFrames > 0 ? 0 : 1;
+}
+
+} // namespace
+
+int main(int argc, char** argv)
+{
+    int demo = 1;
+    int steps = 240;
+    const char* screenshotPath = nullptr;
+
+    for (int i = 1; i < argc; ++i)
+    {
+        if (std::strcmp(argv[i], "--headless") == 0 && i + 1 < argc)
+        {
+            steps = std::atoi(argv[++i]);
+            demo = -1;
+        }
+        else if (std::strcmp(argv[i], "--screenshot") == 0 && i + 1 < argc)
+        {
+            screenshotPath = argv[++i];
+        }
+        else if (std::strcmp(argv[i], "--steps") == 0 && i + 1 < argc)
+        {
+            steps = std::atoi(argv[++i]);
+        }
+        else if (std::strcmp(argv[i], "--demo") == 0 && i + 1 < argc)
+        {
+            demo = std::atoi(argv[++i]);
+        }
+    }
+
+    if (screenshotPath != nullptr)
+    {
+        return runScreenshot(screenshotPath, demo > 0 ? demo : 1, steps);
+    }
+
+    if (demo < 0)
+    {
+        return runHeadless(steps);
+    }
+
+    return runWindowed(demo);
+}

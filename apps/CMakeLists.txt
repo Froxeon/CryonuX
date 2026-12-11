@@ -3,4 +3,10 @@
 if(WIN32)
     add_executable(cryo_sandbox2d sandbox2d/main.cpp)
     target_link_libraries(cryo_sandbox2d PRIVATE cryo::engine user32 gdi32)
+
+    add_executable(cryo_collision_lab collision_lab/main.cpp)
+    target_link_libraries(cryo_collision_lab PRIVATE cryo::engine user32 gdi32)
+
+    add_executable(cryo_solver_lab solver_lab/main.cpp)
+    target_link_libraries(cryo_solver_lab PRIVATE cryo::engine user32 gdi32)
 endif()

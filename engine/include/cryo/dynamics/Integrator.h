@@ -14,7 +14,7 @@ namespace cryo
 template <int N, typename T>
 void integrateVelocities(Body<N, T>& body, const Vec<N, T>& gravity, T h)
 {
-    if (body.type == BodyType::Static)
+    if (body.type == BodyType::Static || !body.awake)
     {
         return;
     }
@@ -49,7 +49,7 @@ void integrateVelocities(Body<N, T>& body, const Vec<N, T>& gravity, T h)
 template <int N, typename T>
 void integrateTransform(Body<N, T>& body, T h)
 {
-    if (body.type == BodyType::Static)
+    if (body.type == BodyType::Static || !body.awake)
     {
         return;
     }

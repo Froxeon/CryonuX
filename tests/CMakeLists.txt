@@ -9,7 +9,12 @@ add_executable(cryo_tests
     math/VecTests.cpp
     dynamics/BodyTests.cpp
     dynamics/IntegrationTests.cpp
-    dynamics/WorldTests.cpp)
+    dynamics/WorldTests.cpp
+    collision/ShapeTests.cpp
+    collision/NarrowPhaseTests.cpp
+    collision/BroadPhaseTests.cpp
+    collision/ContactCacheTests.cpp
+    solver/SolverTests.cpp)
 
 target_include_directories(cryo_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(cryo_tests PRIVATE cryo::engine)

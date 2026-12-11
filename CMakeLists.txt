@@ -36,7 +36,15 @@ target_compile_definitions(cryo_math INTERFACE
 # cryo::engine - 引擎本体（阶段一只有版本信息，后续接入 dynamics/collision）
 # ---------------------------------------------------------------------------
 add_library(cryo_engine STATIC
-    engine/src/Version.cpp)
+    engine/src/Version.cpp
+    engine/src/collision/BroadPhase.cpp
+    engine/src/collision/CollisionWorld.cpp
+    engine/src/collision/ContactCache.cpp
+    engine/src/collision/NarrowPhase.cpp
+    engine/src/collision/Shape.cpp
+    engine/src/solver/ContactSolver.cpp
+    engine/src/solver/SleepManager.cpp
+    engine/src/world/Scene2.cpp)
 add_library(cryo::engine ALIAS cryo_engine)
 
 target_link_libraries(cryo_engine PUBLIC cryo_math)

@@ -39,6 +39,15 @@ struct Body
     T gravityScale{1};
     bool enableGravity{true};
 
+    /// 材质。求解器取两个刚体的几何平均：mu = sqrt(muA·muB)，e = max(eA, eB)。
+    T friction{0.5};
+    T restitution{0};
+
+    /// 休眠状态。awake = false 时积分器与求解器都跳过它；
+    /// 唤醒由 SleepManager 与外部显式调用负责。
+    bool awake{true};
+    T sleepTime{0};
+
     /// 引擎内部标识（等于池内槽位索引），用于调试与序列化。
     std::uint32_t id{0};
 
@@ -70,6 +79,8 @@ struct BodyDef
     T angularDamping{0};
     T gravityScale{1};
     bool enableGravity{true};
+    T friction{0.5};
+    T restitution{0};
 
     BodyDef& setType(BodyType value)
     {
@@ -113,7 +124,17 @@ struct BodyDef
         angularDamping = angular;
         return *this;
     }
+
+    BodyDef& setMaterial(T frictionValue, T restitutionValue)
+    {
+        friction = frictionValue;
+        restitution = restitutionValue;
+        return *this;
+    }
 };
+
+using BodyDef2 = BodyDef<2, Scalar>;
+using BodyDef3 = BodyDef<3, Scalar>;
 
 // ---------------------------------------------------------------------------
 // 状态查询与力的施加
@@ -135,11 +156,13 @@ void updateWorldInertia(Body<N, T>& body)
     body.inertiaWorld.updateWorld(body.transform.rotation);
 }
 
-/// 作用在质心上的力。
+/// 作用在质心上的力。施力即唤醒。
 template <int N, typename T>
 void applyForce(Body<N, T>& body, const Vec<N, T>& force)
 {
     body.force += force;
+    body.awake = true;
+    body.sleepTime = T(0);
 }
 
 /// 作用在世界点上的力，同时产生力矩。
@@ -148,12 +171,16 @@ void applyForceAtPoint(Body<N, T>& body, const Vec<N, T>& force, const Vec<N, T>
 {
     body.force += force;
     body.torque += angularCross(worldPoint - body.centerOfMass(), force);
+    body.awake = true;
+    body.sleepTime = T(0);
 }
 
 template <int N, typename T>
 void applyTorque(Body<N, T>& body, const Angular<N, T>& torque)
 {
     body.torque += torque;
+    body.awake = true;
+    body.sleepTime = T(0);
 }
 
 /// 质心处的冲量：瞬时改变线速度。
@@ -161,12 +188,16 @@ template <int N, typename T>
 void applyLinearImpulse(Body<N, T>& body, const Vec<N, T>& impulse)
 {
     body.linearVelocity += impulse * body.invMass();
+    body.awake = true;
+    body.sleepTime = T(0);
 }
 
 template <int N, typename T>
 void applyAngularImpulse(Body<N, T>& body, const Angular<N, T>& impulse)
 {
     body.angularVelocity += body.inertiaWorld.solve(impulse);
+    body.awake = true;
+    body.sleepTime = T(0);
 }
 
 /// 世界点上的冲量：同时改变线速度与角速度。这是阶段四接触求解器的基本操作。

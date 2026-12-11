@@ -73,6 +73,10 @@ public:
         slot.body.angularDamping = def.angularDamping;
         slot.body.gravityScale = def.gravityScale;
         slot.body.enableGravity = def.enableGravity;
+        slot.body.friction = def.friction;
+        slot.body.restitution = def.restitution;
+        slot.body.awake = true;
+        slot.body.sleepTime = T(0);
         slot.body.id = index;
         slot.alive = true;
 
