@@ -153,36 +153,47 @@ void ContactSolver::solveVelocities(const SolverConfig& config)
 
     for (int iteration = 0; iteration < iterations; ++iteration)
     {
-        for (Constraint& constraint : m_constraints)
-        {
-            // ---- 法向：只允许推、不允许拉 ----
-            Vec2 relative = relativeVelocity(constraint);
-            const Scalar normalVelocity = dot(relative, constraint.normal);
-
-            Scalar delta = constraint.normalMass * (constraint.velocityBias - normalVelocity);
-            Scalar newImpulse = constraint.normalImpulse + delta;
-            if (newImpulse < Scalar(0))
-            {
-                newImpulse = Scalar(0);
-            }
-            delta = newImpulse - constraint.normalImpulse;
-            constraint.normalImpulse = newImpulse;
-            applyImpulse(constraint, constraint.normal * delta);
-
-            // ---- 切向：库仑摩擦锥，上限由累积法向冲量决定 ----
-            relative = relativeVelocity(constraint);
-            const Scalar tangentVelocity = dot(relative, constraint.tangent);
-            const Scalar maxFriction = constraint.friction * constraint.normalImpulse;
-
-            Scalar newTangent = constraint.tangentImpulse - constraint.tangentMass * tangentVelocity;
-            newTangent = std::max(-maxFriction, std::min(maxFriction, newTangent));
-
-            const Scalar tangentDelta = newTangent - constraint.tangentImpulse;
-            constraint.tangentImpulse = newTangent;
-            applyImpulse(constraint, constraint.tangent * tangentDelta);
-        }
+        solveVelocitiesOnce();
     }
 
+    writeBackImpulses();
+    m_stats.velocityIterations = iterations;
+}
+
+void ContactSolver::solveVelocitiesOnce()
+{
+    for (Constraint& constraint : m_constraints)
+    {
+        // ---- 法向：只允许推、不允许拉 ----
+        Vec2 relative = relativeVelocity(constraint);
+        const Scalar normalVelocity = dot(relative, constraint.normal);
+
+            Scalar delta = constraint.normalMass * (constraint.velocityBias - normalVelocity);
+        Scalar newImpulse = constraint.normalImpulse + delta;
+        if (newImpulse < Scalar(0))
+        {
+            newImpulse = Scalar(0);
+        }
+        delta = newImpulse - constraint.normalImpulse;
+        constraint.normalImpulse = newImpulse;
+        applyImpulse(constraint, constraint.normal * delta);
+
+        // ---- 切向：库仑摩擦锥，上限由累积法向冲量决定 ----
+        relative = relativeVelocity(constraint);
+        const Scalar tangentVelocity = dot(relative, constraint.tangent);
+        const Scalar maxFriction = constraint.friction * constraint.normalImpulse;
+
+        Scalar newTangent = constraint.tangentImpulse - constraint.tangentMass * tangentVelocity;
+        newTangent = std::max(-maxFriction, std::min(maxFriction, newTangent));
+
+        const Scalar tangentDelta = newTangent - constraint.tangentImpulse;
+        constraint.tangentImpulse = newTangent;
+        applyImpulse(constraint, constraint.tangent * tangentDelta);
+    }
+}
+
+void ContactSolver::writeBackImpulses()
+{
     Scalar totalImpulse = Scalar(0);
     for (Constraint& constraint : m_constraints)
     {
@@ -193,7 +204,6 @@ void ContactSolver::solveVelocities(const SolverConfig& config)
     }
 
     m_stats.totalNormalImpulse = totalImpulse;
-    m_stats.velocityIterations = iterations;
 }
 
 void ContactSolver::solvePositions(const SolverConfig& config)
@@ -202,52 +212,57 @@ void ContactSolver::solvePositions(const SolverConfig& config)
 
     for (int iteration = 0; iteration < iterations; ++iteration)
     {
-        for (Constraint& constraint : m_constraints)
-        {
-            // 位置变了，锚点在世界系里的位置要重算
-            const Vec2 pointA = constraint.bodyA->transform.transformPoint(constraint.localAnchorA);
-            const Vec2 pointB = constraint.bodyB->transform.transformPoint(constraint.localAnchorB);
-
-            // 穿透无法直接从锚点算出来（两个锚点在流形里是同一点），
-            // 只能以建立约束时的 separation 为基准，加上锚点间距的变化量。
-            const Scalar gapNow = dot(pointB - pointA, constraint.normal);
-            const Scalar separation = constraint.separation + (gapNow - constraint.anchorGap);
-
-            // 目标不是"完全贴合"，而是保留 linearSlop 的允许穿透；
-            // 只有超出允许范围的穿透才需要修正（C 为负）。
-            Scalar correction = config.positionCorrectionRate * (separation + config.linearSlop);
-            if (correction >= Scalar(0))
-            {
-                continue;
-            }
-            correction = std::max(correction, -config.maxLinearCorrection);
-
-            const Vec2 rA = anchorOffset(*constraint.bodyA, constraint.localAnchorA);
-            const Vec2 rB = anchorOffset(*constraint.bodyB, constraint.localAnchorB);
-
-            const Scalar rnA = cross(rA, constraint.normal);
-            const Scalar rnB = cross(rB, constraint.normal);
-            const Scalar k = constraint.invMassA + constraint.invMassB + constraint.invIA * rnA * rnA +
-                             constraint.invIB * rnB * rnB;
-            if (k <= Scalar(kEpsilon))
-            {
-                continue;
-            }
-
-            const Scalar impulse = -correction / k;
-            const Vec2 P = constraint.normal * impulse;
-
-            constraint.bodyA->transform.position -= P * constraint.invMassA;
-            constraint.bodyA->transform.rotation.angle =
-                wrapAngle(constraint.bodyA->transform.rotation.angle - constraint.invIA * cross(rA, P));
-
-            constraint.bodyB->transform.position += P * constraint.invMassB;
-            constraint.bodyB->transform.rotation.angle =
-                wrapAngle(constraint.bodyB->transform.rotation.angle + constraint.invIB * cross(rB, P));
-        }
+        solvePositionsOnce(config);
     }
 
     m_stats.positionIterations = iterations;
+}
+
+void ContactSolver::solvePositionsOnce(const SolverConfig& config)
+{
+    for (Constraint& constraint : m_constraints)
+    {
+            // 位置变了，锚点在世界系里的位置要重算
+        const Vec2 pointA = constraint.bodyA->transform.transformPoint(constraint.localAnchorA);
+        const Vec2 pointB = constraint.bodyB->transform.transformPoint(constraint.localAnchorB);
+
+        // 穿透无法直接从锚点算出来（两个锚点在流形里是同一点），
+        // 只能以建立约束时的 separation 为基准，加上锚点间距的变化量。
+        const Scalar gapNow = dot(pointB - pointA, constraint.normal);
+        const Scalar separation = constraint.separation + (gapNow - constraint.anchorGap);
+
+        // 目标不是"完全贴合"，而是保留 linearSlop 的允许穿透；
+        // 只有超出允许范围的穿透才需要修正（C 为负）。
+        Scalar correction = config.positionCorrectionRate * (separation + config.linearSlop);
+        if (correction >= Scalar(0))
+        {
+            continue;
+        }
+        correction = std::max(correction, -config.maxLinearCorrection);
+
+        const Vec2 rA = anchorOffset(*constraint.bodyA, constraint.localAnchorA);
+        const Vec2 rB = anchorOffset(*constraint.bodyB, constraint.localAnchorB);
+
+        const Scalar rnA = cross(rA, constraint.normal);
+        const Scalar rnB = cross(rB, constraint.normal);
+        const Scalar k =
+            constraint.invMassA + constraint.invMassB + constraint.invIA * rnA * rnA + constraint.invIB * rnB * rnB;
+        if (k <= Scalar(kEpsilon))
+        {
+            continue;
+        }
+
+        const Scalar impulse = -correction / k;
+        const Vec2 P = constraint.normal * impulse;
+
+        constraint.bodyA->transform.position -= P * constraint.invMassA;
+        constraint.bodyA->transform.rotation.angle =
+            wrapAngle(constraint.bodyA->transform.rotation.angle - constraint.invIA * cross(rA, P));
+
+        constraint.bodyB->transform.position += P * constraint.invMassB;
+        constraint.bodyB->transform.rotation.angle =
+            wrapAngle(constraint.bodyB->transform.rotation.angle + constraint.invIB * cross(rB, P));
+    }
 }
 
 } // namespace cryo

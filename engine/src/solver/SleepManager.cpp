@@ -63,10 +63,54 @@ void SleepManager::wakeTouching(World2& world, const std::vector<Manifold>& mani
     }
 }
 
+void SleepManager::wakeJointed(World2& world, const JointSet2& joints)
+{
+    joints.forEach([&](const Joint2& joint) {
+        Body2* bodyA = world.getBody(joint.bodyA);
+        Body2* bodyB = world.getBody(joint.bodyB);
+        if (bodyA == nullptr || bodyB == nullptr)
+        {
+            return;
+        }
+
+        const bool activeA = bodyA->awake && (bodyA->isDynamic() || !isZero(bodyA->linearVelocity));
+        const bool activeB = bodyB->awake && (bodyB->isDynamic() || !isZero(bodyB->linearVelocity));
+
+        if (activeA && bodyB->isDynamic() && !bodyB->awake)
+        {
+            bodyB->awake = true;
+            bodyB->sleepTime = Scalar(0);
+        }
+        if (activeB && bodyA->isDynamic() && !bodyA->awake)
+        {
+            bodyA->awake = true;
+            bodyA->sleepTime = Scalar(0);
+        }
+    });
+}
+
 void SleepManager::update(World2& world,
                           const std::vector<Manifold>& manifolds,
                           Scalar h,
                           const Config& config)
+{
+    updateImpl(world, manifolds, nullptr, h, config);
+}
+
+void SleepManager::update(World2& world,
+                          const std::vector<Manifold>& manifolds,
+                          const JointSet2& joints,
+                          Scalar h,
+                          const Config& config)
+{
+    updateImpl(world, manifolds, &joints, h, config);
+}
+
+void SleepManager::updateImpl(World2& world,
+                              const std::vector<Manifold>& manifolds,
+                              const JointSet2* joints,
+                              Scalar h,
+                              const Config& config)
 {
     const std::size_t slotCount = world.slotCount();
     if (slotCount == 0)
@@ -109,6 +153,23 @@ void SleepManager::update(World2& world,
         {
             unite(static_cast<int>(bodyA->id), static_cast<int>(bodyB->id));
         }
+    }
+
+    // 2b. 关节同样是岛内连线：摆链必须整体睡、整体醒
+    if (joints != nullptr)
+    {
+        joints->forEach([&](const Joint2& joint) {
+            const Body2* bodyA = world.getBody(joint.bodyA);
+            const Body2* bodyB = world.getBody(joint.bodyB);
+            if (bodyA == nullptr || bodyB == nullptr)
+            {
+                return;
+            }
+            if (bodyA->isDynamic() && bodyB->isDynamic() && bodyA->awake && bodyB->awake)
+            {
+                unite(static_cast<int>(bodyA->id), static_cast<int>(bodyB->id));
+            }
+        });
     }
 
     // 3. 每个岛取最"不安静"的那个成员当整岛的静止计时

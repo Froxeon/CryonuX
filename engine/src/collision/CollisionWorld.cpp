@@ -64,6 +64,16 @@ const Shape* CollisionWorld::getShape(BodyHandle handle) const
     return &entry.shape;
 }
 
+const Shape* CollisionWorld::shapeBySlot(std::uint32_t slot) const
+{
+    if (slot >= m_entries.size())
+    {
+        return nullptr;
+    }
+    const Entry& entry = m_entries[slot];
+    return entry.alive ? &entry.shape : nullptr;
+}
+
 void CollisionWorld::dropEntry(int index)
 {
     Entry& entry = m_entries[static_cast<std::size_t>(index)];
@@ -148,6 +158,12 @@ void CollisionWorld::update(const CollisionConfig& config)
         }
 
         if (!collideStaticPairs && bodyA->isStatic() && bodyB->isStatic())
+        {
+            return;
+        }
+
+        // 上层可以否决某些配对（例如被关节连起来的两块默认不互相碰撞）
+        if (pairFilter && !pairFilter(first.handle.index, second.handle.index))
         {
             return;
         }

@@ -83,17 +83,37 @@ struct Rotation<3, T>
 
     Vec<3, T> operator*(const Vec<3, T>& v) const { return rotate(v); }
 
-    /// 用世界坐标系的角速度推进 h 秒：q̇ = 0.5·(ω,0)·q。
-    /// 每步归一化以抵消浮点漂移（阶段六接入陀螺项后仍然需要）。
+    /// 用世界坐标系的角速度推进 h 秒。
+    ///
+    /// 阶段六把这里从「q ← q + 0.5·h·(ω,0)·q 再归一化」的显式欧拉，换成了
+    /// 指数映射的精确形式 q ← exp(0.5·h·ω) · q。单步内 ω 恒定，指数映射就是
+    /// 精确解；一阶形式每步与真实旋转差 O(h²)，归一化会把模长误差掩盖掉，
+    /// 但转角本身仍有偏差，长时间自由翻滚会累积成姿态误差。
+    /// 说明：实测这一步并非 3D 自由翻滚动能漂移的主因（换成精确映射后漂移
+    /// 几乎没变，主因在角动量交接方式，见 Integrator.h），它是独立的精度改进。
+    ///
+    /// 小角度时退回一阶形式：sin(x)/x 在 x→0 处除零，且此时两者差值已在
+    /// 浮点噪声以下，没必要付 sin/cos 的代价。
     void integrate(const Angular<3, T>& omega, T h)
     {
-        const Quat<T> spin(omega.value.data[0], omega.value.data[1], omega.value.data[2], T(0));
-        const Quat<T> delta = spin * q;
+        const T speed = length(omega.value);
+        const T angle = speed * h;
 
-        q.x += T(0.5) * delta.x * h;
-        q.y += T(0.5) * delta.y * h;
-        q.z += T(0.5) * delta.z * h;
-        q.w += T(0.5) * delta.w * h;
+        if (angle < T(1e-6))
+        {
+            const Quat<T> spin(omega.value.data[0], omega.value.data[1], omega.value.data[2], T(0));
+            const Quat<T> delta = spin * q;
+
+            q.x += T(0.5) * delta.x * h;
+            q.y += T(0.5) * delta.y * h;
+            q.z += T(0.5) * delta.z * h;
+            q.w += T(0.5) * delta.w * h;
+            q.renormalize();
+            return;
+        }
+
+        const Quat<T> delta = Quat<T>::fromAxisAngle(omega.value / speed, angle);
+        q = delta * q;
         q.renormalize();
     }
 };

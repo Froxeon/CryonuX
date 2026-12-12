@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 #include "cryo/collision/BroadPhase.h"
@@ -27,6 +28,10 @@ public:
 
     const Shape* getShape(BodyHandle handle) const;
 
+    /// 按刚体槽位索引取形状，不做代际校验。给"按槽位遍历刚体"的场景用
+    /// （CCD 在 World::forEachBody 里拿不到句柄的代际）。
+    const Shape* shapeBySlot(std::uint32_t slot) const;
+
     /// 同步变换 → 更新 AABB 与宽相 → 窄相 → 合并接触缓存。
     /// 每个固定子步调用一次。刚体已被销毁的形状会自动摘除。
     void update(const CollisionConfig& config = CollisionConfig{});
@@ -45,6 +50,10 @@ public:
     /// 是否让两个静态刚体之间也生成接触。默认关闭：静态对静态不产生任何动力学意义，
     /// 但碰撞实验室里需要看它们，所以留一个开关。
     bool collideStaticPairs{false};
+
+    /// 配对否决回调：返回 false 表示这一对不生成接触。
+    /// 参数是两个刚体的槽位索引（顺序不定）。上层用它实现"关节连接的两块默认不碰撞"。
+    std::function<bool(std::uint32_t, std::uint32_t)> pairFilter;
 
     void clear();
 

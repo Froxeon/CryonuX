@@ -73,6 +73,7 @@ public:
         slot.body.angularDamping = def.angularDamping;
         slot.body.gravityScale = def.gravityScale;
         slot.body.enableGravity = def.enableGravity;
+        slot.body.enableGyroscopic = def.enableGyroscopic;
         slot.body.friction = def.friction;
         slot.body.restitution = def.restitution;
         slot.body.awake = true;
@@ -128,8 +129,21 @@ public:
         }
     }
 
+    /// 只读版本，给 const 方法（如 CCD 估算）用。
+    template <typename Fn>
+    void forEachBody(Fn&& fn) const
+    {
+        for (const Slot& slot : m_slots)
+        {
+            if (slot.alive)
+            {
+                fn(slot.body);
+            }
+        }
+    }
+
     /// 外部驱动：把任意 dt 拆成整数个固定子步。
-        void step(T realTimeStep)
+    void step(T realTimeStep)
         {
             if (realTimeStep <= T(0))
             {

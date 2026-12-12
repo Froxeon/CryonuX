@@ -1,0 +1,545 @@
+#include "cryo/solver/JointSolver.h"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
+namespace cryo
+{
+
+namespace
+{
+
+constexpr Scalar kBig = std::numeric_limits<Scalar>::max();
+
+/// 限位的激活判定容差：角度 2°，平移 5 mm。
+constexpr Scalar kLimitAngularSlop = Scalar(2) * kPi / Scalar(180);
+constexpr Scalar kLimitLinearSlop = Scalar(0.005);
+
+Scalar clampValue(Scalar value, Scalar lower, Scalar upper)
+{
+    return std::max(lower, std::min(upper, value));
+}
+
+} // namespace
+
+Scalar JointSolver::effectiveMass(const Constraint& constraint,
+                                  const Vec2& jvA,
+                                  const Vec2& jvB,
+                                  Scalar jwA,
+                                  Scalar jwB)
+{
+    const Scalar k = constraint.invMassA * dot(jvA, jvA) + constraint.invMassB * dot(jvB, jvB) +
+                     constraint.invIA * jwA * jwA + constraint.invIB * jwB * jwB;
+    return k > Scalar(kEpsilon) ? Scalar(1) / k : Scalar(0);
+}
+
+Scalar JointSolver::rowVelocity(const Constraint& constraint, const Row& row)
+{
+    return dot(row.jvA, constraint.bodyA->linearVelocity) + dot(row.jvB, constraint.bodyB->linearVelocity) +
+           row.jwA * constraint.bodyA->angularVelocity.value +
+           row.jwB * constraint.bodyB->angularVelocity.value;
+}
+
+void JointSolver::applyRow(Constraint& constraint, const Row& row, Scalar lambda)
+{
+    constraint.bodyA->linearVelocity += row.jvA * (lambda * constraint.invMassA);
+    constraint.bodyA->angularVelocity.value += constraint.invIA * row.jwA * lambda;
+
+    constraint.bodyB->linearVelocity += row.jvB * (lambda * constraint.invMassB);
+    constraint.bodyB->angularVelocity.value += constraint.invIB * row.jwB * lambda;
+}
+
+void JointSolver::applyPositionImpulse(Body2& bodyA,
+                                       Scalar invMassA,
+                                       Scalar invIA,
+                                       const Vec2& rA,
+                                       Body2& bodyB,
+                                       Scalar invMassB,
+                                       Scalar invIB,
+                                       const Vec2& rB,
+                                       const Vec2& impulse)
+{
+    bodyA.transform.position -= impulse * invMassA;
+    bodyA.transform.rotation.angle = wrapAngle(bodyA.transform.rotation.angle - invIA * cross(rA, impulse));
+
+    bodyB.transform.position += impulse * invMassB;
+    bodyB.transform.rotation.angle = wrapAngle(bodyB.transform.rotation.angle + invIB * cross(rB, impulse));
+}
+
+void JointSolver::clear()
+{
+    m_constraints.clear();
+    m_stats = Stats{};
+}
+
+void JointSolver::prepare(JointSet2& joints, World2& world, Scalar h)
+{
+    m_constraints.clear();
+    m_stats = Stats{};
+    m_h = h > Scalar(0) ? h : Scalar(1) / Scalar(120);
+
+    joints.forEach([&](Joint2& joint) {
+        Body2* bodyA = world.getBody(joint.bodyA);
+        Body2* bodyB = world.getBody(joint.bodyB);
+        if (bodyA == nullptr || bodyB == nullptr)
+        {
+            return;
+        }
+
+        const bool dynamicA = bodyA->isDynamic();
+        const bool dynamicB = bodyB->isDynamic();
+        if (!dynamicA && !dynamicB)
+        {
+            return;
+        }
+
+        // 睡眠的关节整体冻结：一端睡着、另一端还醒着是非法状态，唤醒逻辑会先处理掉
+        if (!bodyA->awake || !bodyB->awake)
+        {
+            return;
+        }
+
+        Constraint constraint;
+        constraint.joint = &joint;
+        constraint.bodyA = bodyA;
+        constraint.bodyB = bodyB;
+        constraint.invMassA = dynamicA ? bodyA->invMass() : Scalar(0);
+        constraint.invMassB = dynamicB ? bodyB->invMass() : Scalar(0);
+        constraint.invIA = (dynamicA && bodyA->inertiaWorld.value > Scalar(kEpsilon))
+                               ? Scalar(1) / bodyA->inertiaWorld.value
+                               : Scalar(0);
+        constraint.invIB = (dynamicB && bodyB->inertiaWorld.value > Scalar(kEpsilon))
+                               ? Scalar(1) / bodyB->inertiaWorld.value
+                               : Scalar(0);
+
+        buildRows(constraint, m_h);
+        warmStart(constraint);
+
+        ++m_stats.constraints;
+        m_stats.rows += constraint.rowCount;
+        m_constraints.push_back(constraint);
+    });
+}
+
+void JointSolver::buildRows(Constraint& constraint, Scalar h)
+{
+    const Joint2& joint = *constraint.joint;
+
+    const Vec2 pointA = constraint.bodyA->transform.transformPoint(joint.localAnchorA);
+    const Vec2 pointB = constraint.bodyB->transform.transformPoint(joint.localAnchorB);
+    constraint.rA = pointA - constraint.bodyA->centerOfMass();
+    constraint.rB = pointB - constraint.bodyB->centerOfMass();
+    constraint.anchorOffset = pointB - pointA;
+
+    auto pointRow = [&](int index, const Vec2& dir, Scalar accumulated) {
+        Row& row = constraint.rows[index];
+        row = Row{};
+        row.jvA = -dir;
+        row.jvB = dir;
+        row.jwA = -cross(constraint.rA, dir);
+        row.jwB = cross(constraint.rB, dir);
+        row.mass = effectiveMass(constraint, row.jvA, row.jvB, row.jwA, row.jwB);
+        row.lower = -kBig;
+        row.upper = kBig;
+        row.bias = Scalar(0);
+        row.impulse = accumulated;
+        row.warmStart = true;
+    };
+
+    auto angularRow = [&](int index, Scalar bias, Scalar lower, Scalar upper, bool warmStart, Scalar accumulated) {
+        Row& row = constraint.rows[index];
+        row = Row{};
+        row.jwA = Scalar(-1);
+        row.jwB = Scalar(1);
+        row.mass = effectiveMass(constraint, row.jvA, row.jvB, row.jwA, row.jwB);
+        row.lower = lower;
+        row.upper = upper;
+        row.bias = bias;
+        row.impulse = accumulated;
+        row.warmStart = warmStart;
+    };
+
+    auto axisRow = [&](int index, const Vec2& axis, Scalar bias, Scalar lower, Scalar upper, bool warmStart) {
+        Row& row = constraint.rows[index];
+        row = Row{};
+        row.jvA = -axis;
+        row.jvB = axis;
+        row.mass = effectiveMass(constraint, row.jvA, row.jvB, row.jwA, row.jwB);
+        row.lower = lower;
+        row.upper = upper;
+        row.bias = bias;
+        row.impulse = Scalar(0);
+        row.warmStart = warmStart;
+    };
+
+    switch (joint.type)
+    {
+    case JointType::Distance:
+    {
+        const Vec2 delta = constraint.anchorOffset;
+        const Scalar len = length(delta);
+        const Vec2 normal = len > Scalar(kEpsilon) ? delta / len : Vec2(Scalar(1), Scalar(0));
+        pointRow(0, normal, joint.impulse0);
+        constraint.rowCount = 1;
+        break;
+    }
+
+    case JointType::Revolute:
+    {
+        pointRow(0, Vec2(Scalar(1), Scalar(0)), joint.impulse0);
+        pointRow(1, Vec2(Scalar(0), Scalar(1)), joint.impulse1);
+        constraint.rowCount = 2;
+
+        if (joint.enableMotor)
+        {
+            const Scalar maxImpulse = joint.motorForce * h;
+            angularRow(2, joint.motorSpeed, -maxImpulse, maxImpulse, false, Scalar(0));
+            constraint.rowCount = 3;
+        }
+
+        if (joint.enableLimit)
+        {
+            const Scalar angle = wrapAngle(constraint.bodyB->transform.rotation.angle -
+                                           constraint.bodyA->transform.rotation.angle - joint.referenceAngle);
+            Scalar lower = Scalar(0);
+            Scalar upper = Scalar(0);
+            bool active = true;
+            if (angle < joint.lowerLimit + kLimitAngularSlop)
+            {
+                lower = Scalar(0);
+                upper = kBig;
+            }
+            else if (angle > joint.upperLimit - kLimitAngularSlop)
+            {
+                lower = -kBig;
+                upper = Scalar(0);
+            }
+            else
+            {
+                active = false;
+            }
+
+            angularRow(3, Scalar(0), lower, upper, false, Scalar(0));
+            if (!active)
+            {
+                constraint.rows[3].mass = Scalar(0);
+            }
+            constraint.rowCount = 4;
+        }
+        break;
+    }
+
+    case JointType::Prismatic:
+    {
+        const Vec2 axis = constraint.bodyA->transform.transformVector(joint.localAxisA);
+        const Scalar axisLength = length(axis);
+        constraint.axis = axisLength > Scalar(kEpsilon) ? axis / axisLength : Vec2(Scalar(1), Scalar(0));
+        const Vec2 side = perp(constraint.axis);
+
+        pointRow(0, side, joint.impulse0);
+        angularRow(1, Scalar(0), -kBig, kBig, true, joint.impulse1);
+        constraint.rowCount = 2;
+
+        if (joint.enableLimit)
+        {
+            const Scalar translation = dot(constraint.axis, constraint.anchorOffset);
+            Scalar lower = Scalar(0);
+            Scalar upper = Scalar(0);
+            bool active = true;
+            if (translation < joint.lowerLimit + kLimitLinearSlop)
+            {
+                lower = Scalar(0);
+                upper = kBig;
+            }
+            else if (translation > joint.upperLimit - kLimitLinearSlop)
+            {
+                lower = -kBig;
+                upper = Scalar(0);
+            }
+            else
+            {
+                active = false;
+            }
+
+            axisRow(2, constraint.axis, Scalar(0), lower, upper, false);
+            if (!active)
+            {
+                constraint.rows[2].mass = Scalar(0);
+            }
+            constraint.rowCount = 3;
+        }
+
+        if (joint.enableMotor)
+        {
+            const Scalar maxImpulse = joint.motorForce * h;
+            axisRow(3, constraint.axis, joint.motorSpeed, -maxImpulse, maxImpulse, false);
+            constraint.rowCount = 4;
+        }
+        break;
+    }
+
+    case JointType::Weld:
+    {
+        pointRow(0, Vec2(Scalar(1), Scalar(0)), joint.impulse0);
+        pointRow(1, Vec2(Scalar(0), Scalar(1)), joint.impulse1);
+        angularRow(2, Scalar(0), -kBig, kBig, true, joint.impulse2);
+        constraint.rowCount = 3;
+        break;
+    }
+    }
+}
+
+void JointSolver::warmStart(Constraint& constraint)
+{
+    for (int i = 0; i < constraint.rowCount; ++i)
+    {
+        const Row& row = constraint.rows[i];
+        if (!row.warmStart || row.impulse == Scalar(0) || row.mass == Scalar(0))
+        {
+            continue;
+        }
+        applyRow(constraint, row, row.impulse);
+    }
+}
+
+void JointSolver::solveVelocitiesOnce()
+{
+    for (Constraint& constraint : m_constraints)
+    {
+        for (int i = 0; i < constraint.rowCount; ++i)
+        {
+            Row& row = constraint.rows[i];
+            if (row.mass == Scalar(0))
+            {
+                continue;
+            }
+
+            const Scalar velocity = rowVelocity(constraint, row);
+            Scalar lambda = row.mass * (row.bias - velocity);
+            const Scalar newImpulse = clampValue(row.impulse + lambda, row.lower, row.upper);
+            lambda = newImpulse - row.impulse;
+            row.impulse = newImpulse;
+
+            applyRow(constraint, row, lambda);
+        }
+    }
+}
+
+void JointSolver::writeBackImpulses()
+{
+    for (Constraint& constraint : m_constraints)
+    {
+        Joint2* joint = constraint.joint;
+        joint->impulse0 = constraint.rows[0].impulse;
+        joint->impulse1 = constraint.rowCount > 1 ? constraint.rows[1].impulse : Scalar(0);
+        joint->impulse2 = constraint.rowCount > 2 ? constraint.rows[2].impulse : Scalar(0);
+        joint->impulse3 = constraint.rowCount > 3 ? constraint.rows[3].impulse : Scalar(0);
+    }
+}
+
+void JointSolver::solvePositionsOnce(const JointConfig& config)
+{
+    const Scalar rate = config.positionCorrectionRate;
+    const Scalar maxCorrection = config.maxLinearCorrection;
+
+    for (Constraint& constraint : m_constraints)
+    {
+        Body2& bodyA = *constraint.bodyA;
+        Body2& bodyB = *constraint.bodyB;
+        const Joint2& joint = *constraint.joint;
+
+        // 位姿在上一步被改过，锚点必须重算
+        const Vec2 pointA = bodyA.transform.transformPoint(joint.localAnchorA);
+        const Vec2 pointB = bodyB.transform.transformPoint(joint.localAnchorB);
+        const Vec2 rA = pointA - bodyA.centerOfMass();
+        const Vec2 rB = pointB - bodyB.centerOfMass();
+        const Vec2 offset = pointB - pointA;
+
+        switch (joint.type)
+        {
+        case JointType::Distance:
+        {
+            const Scalar len = length(offset);
+            if (len <= Scalar(kEpsilon))
+            {
+                continue;
+            }
+            const Vec2 normal = offset / len;
+            const Scalar error =
+                clampValue(len - joint.length, -maxCorrection, maxCorrection);
+            if (std::fabs(error) <= Scalar(kEpsilon))
+            {
+                continue;
+            }
+
+            const Scalar rnA = cross(rA, normal);
+            const Scalar rnB = cross(rB, normal);
+            const Scalar k =
+                constraint.invMassA + constraint.invMassB + constraint.invIA * rnA * rnA + constraint.invIB * rnB * rnB;
+            if (k <= Scalar(kEpsilon))
+            {
+                continue;
+            }
+
+            const Vec2 impulse = normal * (-rate * error / k);
+            applyPositionImpulse(bodyA, constraint.invMassA, constraint.invIA, rA, bodyB, constraint.invMassB,
+                                 constraint.invIB, rB, impulse);
+            break;
+        }
+
+        case JointType::Revolute:
+        case JointType::Weld:
+        {
+            // 锚点重合：2×2 解一个耦合的平移修正
+            const Scalar k11 = constraint.invMassA + constraint.invMassB + constraint.invIA * rA.data[1] * rA.data[1] +
+                               constraint.invIB * rB.data[1] * rB.data[1];
+            const Scalar k12 =
+                -(constraint.invIA * rA.data[0] * rA.data[1] + constraint.invIB * rB.data[0] * rB.data[1]);
+            const Scalar k22 = constraint.invMassA + constraint.invMassB + constraint.invIA * rA.data[0] * rA.data[0] +
+                               constraint.invIB * rB.data[0] * rB.data[0];
+            const Scalar det = k11 * k22 - k12 * k12;
+
+            if (std::fabs(det) > Scalar(kEpsilon))
+            {
+                const Scalar correctionX = clampValue(offset.data[0], -maxCorrection, maxCorrection);
+                const Scalar correctionY = clampValue(offset.data[1], -maxCorrection, maxCorrection);
+                const Scalar bx = -rate * correctionX;
+                const Scalar by = -rate * correctionY;
+
+                const Vec2 impulse((k22 * bx - k12 * by) / det, (k11 * by - k12 * bx) / det);
+                applyPositionImpulse(bodyA, constraint.invMassA, constraint.invIA, rA, bodyB, constraint.invMassB,
+                                     constraint.invIB, rB, impulse);
+            }
+
+            if (joint.type == JointType::Revolute)
+            {
+                if (!joint.enableLimit)
+                {
+                    break;
+                }
+
+                // 限位：把角度推回区间内
+                const Scalar angle =
+                    wrapAngle(bodyB.transform.rotation.angle - bodyA.transform.rotation.angle - joint.referenceAngle);
+                Scalar error = Scalar(0);
+                if (angle < joint.lowerLimit)
+                {
+                    error = angle - joint.lowerLimit;
+                }
+                else if (angle > joint.upperLimit)
+                {
+                    error = angle - joint.upperLimit;
+                }
+                else
+                {
+                    break;
+                }
+
+                const Scalar k = constraint.invIA + constraint.invIB;
+                if (k <= Scalar(kEpsilon))
+                {
+                    break;
+                }
+                const Scalar lambda = -rate * error / k;
+                bodyA.transform.rotation.angle = wrapAngle(bodyA.transform.rotation.angle - constraint.invIA * lambda);
+                bodyB.transform.rotation.angle = wrapAngle(bodyB.transform.rotation.angle + constraint.invIB * lambda);
+                break;
+            }
+
+            // Weld：还要锁相对转角
+            Scalar angleError =
+                wrapAngle(bodyB.transform.rotation.angle - bodyA.transform.rotation.angle - joint.referenceAngle);
+            if (std::fabs(angleError) <= config.angularSlop)
+            {
+                break;
+            }
+            angleError = clampValue(angleError, -Scalar(0.2), Scalar(0.2));
+
+            const Scalar angularK = constraint.invIA + constraint.invIB;
+            if (angularK <= Scalar(kEpsilon))
+            {
+                break;
+            }
+            const Scalar angularLambda = -rate * angleError / angularK;
+            bodyA.transform.rotation.angle =
+                wrapAngle(bodyA.transform.rotation.angle - constraint.invIA * angularLambda);
+            bodyB.transform.rotation.angle =
+                wrapAngle(bodyB.transform.rotation.angle + constraint.invIB * angularLambda);
+            break;
+        }
+
+        case JointType::Prismatic:
+        {
+            const Vec2 axis = bodyA.transform.transformVector(joint.localAxisA);
+            const Scalar axisLength = length(axis);
+            const Vec2 unitAxis = axisLength > Scalar(kEpsilon) ? axis / axisLength : Vec2(Scalar(1), Scalar(0));
+            const Vec2 side = perp(unitAxis);
+
+            // 1) 垂直于轴的方向必须锁死
+            const Scalar sideError = dot(side, offset);
+            const Scalar rnA = cross(rA, side);
+            const Scalar rnB = cross(rB, side);
+            const Scalar sideK =
+                constraint.invMassA + constraint.invMassB + constraint.invIA * rnA * rnA + constraint.invIB * rnB * rnB;
+            if (sideK > Scalar(kEpsilon) && std::fabs(sideError) > Scalar(kEpsilon))
+            {
+                const Scalar clamped = clampValue(sideError, -maxCorrection, maxCorrection);
+                const Vec2 impulse = side * (-rate * clamped / sideK);
+                applyPositionImpulse(bodyA, constraint.invMassA, constraint.invIA, rA, bodyB, constraint.invMassB,
+                                     constraint.invIB, rB, impulse);
+            }
+
+            // 2) 相对转角锁死
+            Scalar angleError =
+                wrapAngle(bodyB.transform.rotation.angle - bodyA.transform.rotation.angle - joint.referenceAngle);
+            if (std::fabs(angleError) > config.angularSlop)
+            {
+                angleError = clampValue(angleError, -Scalar(0.2), Scalar(0.2));
+                const Scalar angularK = constraint.invIA + constraint.invIB;
+                if (angularK > Scalar(kEpsilon))
+                {
+                    const Scalar lambda = -rate * angleError / angularK;
+                    bodyA.transform.rotation.angle =
+                        wrapAngle(bodyA.transform.rotation.angle - constraint.invIA * lambda);
+                    bodyB.transform.rotation.angle =
+                        wrapAngle(bodyB.transform.rotation.angle + constraint.invIB * lambda);
+                }
+            }
+
+            // 3) 行程限位
+            if (!joint.enableLimit)
+            {
+                break;
+            }
+            const Scalar translation = dot(unitAxis, offset);
+            Scalar limitError = Scalar(0);
+            if (translation < joint.lowerLimit)
+            {
+                limitError = translation - joint.lowerLimit;
+            }
+            else if (translation > joint.upperLimit)
+            {
+                limitError = translation - joint.upperLimit;
+            }
+            else
+            {
+                break;
+            }
+
+            const Scalar limitK = constraint.invMassA + constraint.invMassB;
+            if (limitK <= Scalar(kEpsilon))
+            {
+                break;
+            }
+            const Scalar clamped = clampValue(limitError, -maxCorrection, maxCorrection);
+            const Vec2 impulse = unitAxis * (-rate * clamped / limitK);
+            bodyA.transform.position -= impulse * constraint.invMassA;
+            bodyB.transform.position += impulse * constraint.invMassB;
+            break;
+        }
+        }
+    }
+}
+
+} // namespace cryo

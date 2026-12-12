@@ -3,6 +3,7 @@
 #include <vector>
 
 #include "cryo/collision/Manifold.h"
+#include "cryo/dynamics/Joint.h"
 #include "cryo/dynamics/World.h"
 
 namespace cryo
@@ -31,10 +32,25 @@ public:
     /// 唤醒与活动刚体（或运动中的 Kinematic 体）接触的睡眠刚体。
     void wakeTouching(World2& world, const std::vector<Manifold>& manifolds);
 
+    /// 唤醒与活动刚体由关节相连的睡眠刚体。
+    ///
+    /// 关节传递力，一端在动另一端不能睡：摆锤上端被拨动时下端必须跟着醒，
+    /// 否则会出现"上半截在摆、下半截挂在半空"的鬼影。
+    void wakeJointed(World2& world, const JointSet2& joints);
+
     /// 累加静止时间，把整座岛送入睡眠。
     void update(World2& world, const std::vector<Manifold>& manifolds, Scalar h, const Config& config);
 
     void update(World2& world, const std::vector<Manifold>& manifolds, Scalar h);
+
+    /// 带关节的版本：关节连接也算岛内连线，关节链不会半睡。
+    void update(World2& world,
+                const std::vector<Manifold>& manifolds,
+                const JointSet2& joints,
+                Scalar h,
+                const Config& config);
+
+    void update(World2& world, const std::vector<Manifold>& manifolds, const JointSet2& joints, Scalar h);
 
     int sleepingCount(World2& world);
 
@@ -44,6 +60,11 @@ public:
 private:
     int find(int index);
     void unite(int a, int b);
+    void updateImpl(World2& world,
+                    const std::vector<Manifold>& manifolds,
+                    const JointSet2* joints,
+                    Scalar h,
+                    const Config& config);
 
     std::vector<int> m_parent;
     int m_lastIslandCount{0};
@@ -54,6 +75,14 @@ private:
 inline void SleepManager::update(World2& world, const std::vector<Manifold>& manifolds, Scalar h)
 {
     update(world, manifolds, h, Config{});
+}
+
+inline void SleepManager::update(World2& world,
+                                 const std::vector<Manifold>& manifolds,
+                                 const JointSet2& joints,
+                                 Scalar h)
+{
+    update(world, manifolds, joints, h, Config{});
 }
 
 } // namespace cryo

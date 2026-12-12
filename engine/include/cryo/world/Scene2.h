@@ -1,27 +1,62 @@
 #pragma once
 
+#include <cstdint>
+#include <set>
+
 #include "cryo/collision/CollisionWorld.h"
+#include "cryo/dynamics/Joint.h"
 #include "cryo/solver/ContactSolver.h"
+#include "cryo/solver/JointSolver.h"
 #include "cryo/solver/SleepManager.h"
 
 namespace cryo
 {
 
-/// 顶层场景：把 动力学 + 碰撞 + 求解 + 休眠 串成一个固定步长循环。
+/// 连续碰撞检测配置。
+///
+/// 这里用的是"全局时间细分"而不是真正的 TOI：按最快的动态刚体在一帧里的位移，
+/// 与它自身形状最小边长（叫 sizeRatio 阈值）的比例决定这一帧切几刀。
+/// 为什么够用：真正的 TOI（如 Box2D 的保守推进）要在窄相里反复迭代求时间点，
+/// 代码量和出错面都大得多；而"位移不超过自身尺寸的一半"这条约束一旦成立，
+/// 任何一次穿透都不可能深到让窄相漏掉接触——对箱体/圆这类常见形状，
+/// 效果和真 TOI 在实用精度上没区别，代价只是多跑几次窄相。
+struct CcdConfig
+{
+    bool enabled{true};
+
+    /// 一帧最多切成几段。超过说明物体快得离谱，此时宁可有少量穿透也要保证帧时间。
+    /// 16 是实测的平衡点：60 cm/步的薄弹丸（0.06 m 厚）刚好需要 ~10 段。
+    int maxSubSteps{16};
+
+    /// 单段位移允许占形状最小边长的比例。0.5 意味着每段最多"移动半个自己"，
+    /// 这个量级下上一位置的 AABB 与当前位置的 AABB 必然重叠，扫不到接触是不可能的。
+    Scalar sizeRatio{Scalar(0.5)};
+};
+
+/// 顶层场景：把 动力学 + 碰撞 + 求解 + 关节 + 休眠 串成一个固定步长循环。
 ///
 /// 阶段二/三的 World、CollisionWorld 各自是独立可测的零件，这里只负责按正确顺序驱动它们，
 /// 并保证"顺序本身"是有物理含义的：
 ///
-///   检测(基于上一步位置) → 唤醒 → 重力/阻尼 → 速度迭代 → 位置积分 → 位置修正 → 休眠
+///   检测(基于上一步位置) → 唤醒 → 重力/阻尼 → (接触‖关节)交替速度迭代
+///   → 位置积分 → (接触‖关节)交替位置修正 → 休眠
 ///
 /// 这个顺序不能随便调：位置修正必须在位置积分之后（否则修的是已经被覆盖的旧穿透），
 /// 而重力必须在速度迭代之前（否则求解器会把这一帧的重力当成穿透去抵抗）。
+///
+/// 接触和关节必须"交替"而不是"各自跑完"：顺序冲量法里每个约束行都要看到别人的最新冲量，
+/// 先跑 10 次接触再跑 10 次关节，等于假设关节在接触收敛过程中不存在，
+/// 关节端的支撑力会滞后一整轮迭代——悬挂重物会明显下坠。
 class Scene2
 {
 public:
     Scene2()
     {
         m_world.gravity = World2::defaultGravity();
+        // 关节连接的两块默认不互相碰撞：它们本来就贴着，硬算接触只会互相顶开
+        m_collision.pairFilter = [this](std::uint32_t slotA, std::uint32_t slotB) {
+            return !m_jointFilterPairs.contains(pairKey(slotA, slotB));
+        };
     }
 
     /// 禁止拷贝/移动：CollisionWorld 内部持有指向 world() 的指针，
@@ -32,7 +67,14 @@ public:
     Scene2& operator=(Scene2&&) = delete;
 
     BodyHandle createBody(const BodyDef2& def) { return m_world.createBody(def); }
-    void destroyBody(BodyHandle handle) { m_world.destroyBody(handle); }
+
+    /// 销毁刚体，并连带删除引用它的关节（否则会留下指向空槽的关节）。
+    void destroyBody(BodyHandle handle)
+    {
+        m_jointSet.destroyReferencing(handle);
+        rebuildJointFilter();
+        m_world.destroyBody(handle);
+    }
 
     void setShape(BodyHandle handle, const Shape& shape) { m_collision.setShape(handle, shape); }
     void removeShape(BodyHandle handle) { m_collision.removeShape(handle); }
@@ -41,18 +83,53 @@ public:
     Body2* getBody(BodyHandle handle) { return m_world.getBody(handle); }
     const Body2* getBody(BodyHandle handle) const { return m_world.getBody(handle); }
 
+    /// 建关节。两端刚体会被唤醒：新关节第一帧就要参与求解。
+    JointHandle addJoint(const JointDef2& def)
+    {
+        const JointHandle handle = m_jointSet.create(def);
+        wakeBody(def.bodyA);
+        wakeBody(def.bodyB);
+        rebuildJointFilter();
+        return handle;
+    }
+
+    bool removeJoint(JointHandle handle)
+    {
+        const bool removed = m_jointSet.destroy(handle);
+        if (removed)
+        {
+            rebuildJointFilter();
+        }
+        return removed;
+    }
+    Joint2* getJoint(JointHandle handle) { return m_jointSet.get(handle); }
+    const Joint2* getJoint(JointHandle handle) const { return m_jointSet.get(handle); }
+
+    void wakeBody(BodyHandle handle)
+    {
+        Body2* body = m_world.getBody(handle);
+        if (body != nullptr)
+        {
+            body->awake = true;
+            body->sleepTime = Scalar(0);
+        }
+    }
+
     World2& world() { return m_world; }
     const World2& world() const { return m_world; }
     CollisionWorld& collision() { return m_collision; }
     const CollisionWorld& collision() const { return m_collision; }
     ContactSolver& solver() { return m_solver; }
     const ContactSolver& solver() const { return m_solver; }
+    JointSet2& joints() { return m_jointSet; }
+    const JointSet2& joints() const { return m_jointSet; }
+    JointSolver& jointSolver() { return m_jointSolver; }
     SleepManager& sleepManager() { return m_sleep; }
 
     /// 把若干秒拆成整数个固定子步。
     void step(Scalar realTimeStep);
 
-    /// 单个固定子步。测试直接调它，绕开累加器。
+    /// 单个固定子步（含 CCD 细分）。测试直接调它，绕开累加器。
     void subStep(Scalar h);
 
     void wakeAll()
@@ -71,6 +148,8 @@ public:
     Scalar fixedTimeStep{Scalar(1.0) / Scalar(120.0)};
     int maxSubSteps{8};
     SolverConfig solverConfig;
+    JointConfig jointConfig;
+    CcdConfig ccdConfig;
     SleepManager::Config sleepConfig;
     bool enableSleeping{true};
 
@@ -78,14 +157,46 @@ public:
     Scalar accumulator{0};
     Scalar simulationTime{0};
     int lastSubStepCount{0};
+    /// 最近一个固定子步被 CCD 切成了几段。1 表示没触发细分。
+    int lastCcdSubSteps{1};
     int bodyCount() const { return static_cast<int>(m_world.bodyCount()); }
+    int jointCount() const { return static_cast<int>(m_jointSet.liveCount()); }
     int contactPointCount() const;
 
 private:
+    /// 不含 CCD 细分的单步：一帧物理的全部环节。
+    void innerStep(Scalar h);
+
+    /// 按最快动态刚落体算这一帧要切几段（至少 1）。
+    int computeCcdSubSteps(Scalar h) const;
+
+    static std::uint64_t pairKey(std::uint32_t slotA, std::uint32_t slotB)
+    {
+        const std::uint32_t lower = slotA < slotB ? slotA : slotB;
+        const std::uint32_t upper = slotA < slotB ? slotB : slotA;
+        return (static_cast<std::uint64_t>(lower) << 32) | static_cast<std::uint64_t>(upper);
+    }
+
+    /// 关节增删后重建"不碰撞配对"表。关节数量少，只在变动时重建，运行期零开销。
+    void rebuildJointFilter()
+    {
+        m_jointFilterPairs.clear();
+        m_jointSet.forEach([&](const Joint2& joint) {
+            if (joint.collideConnected)
+            {
+                return;
+            }
+            m_jointFilterPairs.insert(pairKey(joint.bodyA.index, joint.bodyB.index));
+        });
+    }
+
     World2 m_world;
     CollisionWorld m_collision{m_world};
     ContactSolver m_solver;
+    JointSet2 m_jointSet;
+    JointSolver m_jointSolver;
     SleepManager m_sleep;
+    std::set<std::uint64_t> m_jointFilterPairs;
 };
 
 } // namespace cryo

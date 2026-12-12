@@ -8,13 +8,22 @@ add_executable(cryo_tests
     math/TransformTests.cpp
     math/VecTests.cpp
     dynamics/BodyTests.cpp
+    dynamics/Dynamics3DTests.cpp
     dynamics/IntegrationTests.cpp
     dynamics/WorldTests.cpp
     collision/ShapeTests.cpp
     collision/NarrowPhaseTests.cpp
     collision/BroadPhaseTests.cpp
     collision/ContactCacheTests.cpp
-    solver/SolverTests.cpp)
+    collision3/BroadPhase3Tests.cpp
+    collision3/ConvexCollideTests.cpp
+    collision3/NarrowPhase3Tests.cpp
+    collision3/Shape3Tests.cpp
+    dynamics3/Joint3Tests.cpp
+    world3/Scene3Tests.cpp
+    solver/SolverTests.cpp
+    solver/JointTests.cpp
+    solver/CcdTests.cpp)
 
 target_include_directories(cryo_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(cryo_tests PRIVATE cryo::engine)

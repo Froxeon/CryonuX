@@ -42,9 +42,20 @@ add_library(cryo_engine STATIC
     engine/src/collision/ContactCache.cpp
     engine/src/collision/NarrowPhase.cpp
     engine/src/collision/Shape.cpp
+    engine/src/collision3/BroadPhase3.cpp
+    engine/src/collision3/Epa.cpp
+    engine/src/collision3/Gjk.cpp
+    engine/src/collision3/NarrowPhase3.cpp
+    engine/src/collision3/Shape3.cpp
+    engine/src/dynamics/Joint.cpp
+    engine/src/dynamics/Joint3.cpp
     engine/src/solver/ContactSolver.cpp
+    engine/src/solver/ContactSolver3.cpp
+    engine/src/solver/JointSolver.cpp
+    engine/src/solver/JointSolver3.cpp
     engine/src/solver/SleepManager.cpp
-    engine/src/world/Scene2.cpp)
+    engine/src/world/Scene2.cpp
+    engine/src/world/Scene3.cpp)
 add_library(cryo::engine ALIAS cryo_engine)
 
 target_link_libraries(cryo_engine PUBLIC cryo_math)

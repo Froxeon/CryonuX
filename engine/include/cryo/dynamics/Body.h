@@ -39,6 +39,12 @@ struct Body
     T gravityScale{1};
     bool enableGravity{true};
 
+    /// 陀螺项 ω × (I·ω)。只对 3D 有意义（2D 的转动只有一个自由度，该项恒为零）。
+    ///
+    /// 默认开：关掉它，非对称惯量的自由翻滚会变成"不会翻滚"的假象——
+    /// 角速度各分量互不影响，一根细长杆会绕同一个世界轴匀速转下去。
+    bool enableGyroscopic{true};
+
     /// 材质。求解器取两个刚体的几何平均：mu = sqrt(muA·muB)，e = max(eA, eB)。
     T friction{0.5};
     T restitution{0};
@@ -79,6 +85,7 @@ struct BodyDef
     T angularDamping{0};
     T gravityScale{1};
     bool enableGravity{true};
+    bool enableGyroscopic{true};
     T friction{0.5};
     T restitution{0};
 

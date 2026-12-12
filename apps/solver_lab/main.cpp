@@ -30,7 +30,7 @@ constexpr int kWindowHeight = 720;
 constexpr Scalar kPixelsPerMeter = Scalar(62);
 constexpr int kOriginScreenX = kWindowWidth / 2;
 constexpr int kGroundMargin = 120;
-constexpr int kDemoCount = 4;
+constexpr int kDemoCount = 6;
 
 int toScreenX(Scalar x)
 {
@@ -42,7 +42,8 @@ int toScreenY(Scalar y)
     return kWindowHeight - kGroundMargin - static_cast<int>(y * kPixelsPerMeter);
 }
 
-const char* kDemoNames[kDemoCount] = {"box stack (sleeping)", "pyramid", "friction ramp", "restitution balls"};
+const char* kDemoNames[kDemoCount] = {"box stack (sleeping)", "pyramid", "friction ramp", "restitution balls",
+                                      "joint chain", "CCD bullet"};
 
 struct Item
 {
@@ -71,6 +72,7 @@ public:
         m_scene = std::make_unique<cryo::Scene2>();
         m_scene->enableSleeping = true;
         m_items.clear();
+        m_joints.clear();
         m_time = Scalar(0);
 
         switch (m_demo)
@@ -84,8 +86,14 @@ public:
         case 3:
             buildFrictionRamp();
             break;
-        default:
+        case 4:
             buildRestitutionBalls();
+            break;
+        case 5:
+            buildJointChain();
+            break;
+        default:
+            buildCcdBullet();
             break;
         }
     }
@@ -250,11 +258,72 @@ private:
         }
     }
 
+    /// 六节铰链摆链：顶端固定在静态锚点上，初速从下端踢一脚，整条链甩起来。
+    /// 关节连接的两块之间不做碰撞过滤，所以这里让相邻节只靠关节相接、不重叠。
+    void buildJointChain()
+    {
+        const Scalar linkLength = Scalar(0.6);
+        const Scalar halfHeight = linkLength * Scalar(0.5);
+        const Scalar topY = Scalar(5.0);
+        const int linkCount = 6;
+
+        addShape(Vec2(Scalar(0), topY), Scalar(0), cryo::Shape::makeBox(Scalar(0.15), Scalar(0.15)),
+                 cryo::BodyType::Static, Scalar(0), Scalar(0), Scalar(0.5), Scalar(0), RGB(80, 90, 108));
+        const cryo::BodyHandle anchor = m_items.back().body;
+
+        cryo::BodyHandle upper = anchor;
+        for (int i = 0; i < linkCount; ++i)
+        {
+            const Scalar centerY = topY - Scalar(0.15) - halfHeight - linkLength * Scalar(i);
+            const COLORREF fill = (i % 2 == 0) ? RGB(96, 168, 224) : RGB(150, 200, 240);
+            const cryo::BodyHandle link = addBox(Vec2(Scalar(0), centerY), Scalar(0), Scalar(0.12), halfHeight,
+                                                 Scalar(0.4), Scalar(0), fill);
+
+            cryo::JointDef2 def;
+            def.type = cryo::JointType::Revolute;
+            def.setBodies(upper, link);
+            // 铰链点 = 上一节的下端 = 本节的上端；锚点必须重合，否则第一帧会被硬拽到一起
+            const Vec2 upperAnchor = (i == 0) ? Vec2(Scalar(0), Scalar(-0.15)) : Vec2(Scalar(0), -halfHeight);
+            def.setAnchors(upperAnchor, Vec2(Scalar(0), halfHeight));
+            def.referenceAngle = Scalar(0);
+            m_joints.push_back(m_scene->addJoint(def));
+            upper = link;
+        }
+
+        // 给最下一节一个横向初速，整条链立刻摆起来
+        m_scene->getBody(upper)->linearVelocity = Vec2(Scalar(16), Scalar(0));
+    }
+
+    /// CCD：40 m/s 的弹丸朝一堵 10 cm 厚的墙飞。
+    /// 一步位移 0.33 m，是自身厚度的 5 倍多；不开 CCD 必然穿墙（solver 测试里有对照组）。
+    void buildCcdBullet()
+    {
+        addGround(Scalar(8));
+
+        addShape(Vec2(Scalar(3), Scalar(1.5)), Scalar(0), cryo::Shape::makeBox(Scalar(0.05), Scalar(1.5)),
+                 cryo::BodyType::Static, Scalar(0), Scalar(0), Scalar(0.6), Scalar(0), RGB(74, 84, 102));
+
+        const cryo::BodyHandle bullet = addShape(Vec2(Scalar(-6), Scalar(1.5)), Scalar(0),
+                                                 cryo::Shape::makeBox(Scalar(0.03), Scalar(0.3)),
+                                                 cryo::BodyType::Dynamic, Scalar(2), Scalar(0.2), Scalar(0.5),
+                                                 Scalar(0), RGB(235, 120, 120));
+        m_scene->getBody(bullet)->linearVelocity = Vec2(Scalar(40), Scalar(0));
+
+        // 对照：同样起点、慢速的弹丸，正常停在墙前
+        const cryo::BodyHandle slow = addShape(Vec2(Scalar(-6), Scalar(0.4)), Scalar(0),
+                                               cryo::Shape::makeBox(Scalar(0.03), Scalar(0.3)),
+                                               cryo::BodyType::Dynamic, Scalar(2), Scalar(0.2), Scalar(0.5),
+                                               Scalar(0), RGB(150, 200, 240));
+        m_scene->getBody(slow)->linearVelocity = Vec2(Scalar(8), Scalar(0));
+    }
+
     void drawShape(HDC dc, const Item& item, const cryo::Body2& body) const;
     void drawContacts(HDC dc) const;
+    void drawJoints(HDC dc) const;
 
     std::unique_ptr<cryo::Scene2> m_scene;
     std::vector<Item> m_items;
+    std::vector<cryo::JointHandle> m_joints;
     int m_demo{1};
     Scalar m_time{0};
 };
@@ -329,6 +398,41 @@ void Lab::drawContacts(HDC dc) const
     }
 }
 
+void Lab::drawJoints(HDC dc) const
+{
+    HPEN pen = CreatePen(PS_SOLID, 2, RGB(250, 200, 120));
+    HGDIOBJ oldPen = SelectObject(dc, pen);
+
+    for (const cryo::JointHandle handle : m_joints)
+    {
+        const cryo::Joint2* joint = m_scene->getJoint(handle);
+        if (joint == nullptr)
+        {
+            continue;
+        }
+        const cryo::Body2* bodyA = m_scene->getBody(joint->bodyA);
+        const cryo::Body2* bodyB = m_scene->getBody(joint->bodyB);
+        if (bodyA == nullptr || bodyB == nullptr)
+        {
+            continue;
+        }
+
+        const Vec2 pointA = bodyA->transform.transformPoint(joint->localAnchorA);
+        const Vec2 pointB = bodyB->transform.transformPoint(joint->localAnchorB);
+
+        MoveToEx(dc, toScreenX(pointA.data[0]), toScreenY(pointA.data[1]), nullptr);
+        LineTo(dc, toScreenX(pointB.data[0]), toScreenY(pointB.data[1]));
+
+        // 关节销：两条锚点线重合时它就是一个点
+        const int cx = toScreenX(pointA.data[0]);
+        const int cy = toScreenY(pointA.data[1]);
+        Ellipse(dc, cx - 4, cy - 4, cx + 4, cy + 4);
+    }
+
+    SelectObject(dc, oldPen);
+    DeleteObject(pen);
+}
+
 void Lab::draw(HDC dc)
 {
     RECT background{0, 0, kWindowWidth, kWindowHeight};
@@ -354,6 +458,7 @@ void Lab::draw(HDC dc)
     }
 
     drawContacts(dc);
+    drawJoints(dc);
 
     char buffer[256];
     std::snprintf(buffer, sizeof(buffer), "demo %d/%d : %s      t = %.2f s", m_demo, kDemoCount, demoName(),
@@ -366,20 +471,21 @@ void Lab::draw(HDC dc)
     const int sleeping = m_scene->sleepManager().sleepingCount(m_scene->world());
 
     std::snprintf(buffer, sizeof(buffer),
-                  "bodies %d   awake %d   sleeping %d   islands %d   contacts %d", m_scene->bodyCount(),
-                  m_scene->awakeBodyCount(), sleeping, m_scene->sleepManager().lastIslandCount(),
-                  m_scene->contactPointCount());
+                  "bodies %d   joints %d   awake %d   sleeping %d   islands %d   contacts %d", m_scene->bodyCount(),
+                  m_scene->jointCount(), m_scene->awakeBodyCount(), sleeping,
+                  m_scene->sleepManager().lastIslandCount(), m_scene->contactPointCount());
     SetTextColor(dc, RGB(180, 190, 206));
     TextOutA(dc, 16, 34, buffer, static_cast<int>(std::strlen(buffer)));
 
     std::snprintf(buffer, sizeof(buffer),
-                  "constraints %d   max penetration %.1f mm   normal impulse %.3f   KE %.4f J", stats.constraints,
-                  static_cast<double>(stats.maxPenetration * Scalar(1000)),
-                  static_cast<double>(stats.totalNormalImpulse), static_cast<double>(m_scene->kineticEnergy()));
+                  "constraints %d   max penetration %.1f mm   normal impulse %.3f   KE %.4f J   ccd sub-steps %d",
+                  stats.constraints, static_cast<double>(stats.maxPenetration * Scalar(1000)),
+                  static_cast<double>(stats.totalNormalImpulse), static_cast<double>(m_scene->kineticEnergy()),
+                  m_scene->lastCcdSubSteps);
     SetTextColor(dc, RGB(150, 160, 176));
     TextOutA(dc, 16, 54, buffer, static_cast<int>(std::strlen(buffer)));
 
-    const char* hint = "1-4: switch demo   Space: pause   S: single step   R: reset   Esc: quit";
+    const char* hint = "1-6: switch demo   Space: pause   S: single step   R: reset   Esc: quit";
     SetTextColor(dc, RGB(110, 118, 132));
     TextOutA(dc, 16, kWindowHeight - 28, hint, static_cast<int>(std::strlen(hint)));
 }
@@ -453,8 +559,8 @@ int runHeadless(int steps)
         cryo::Scene2& scene = lab.scene();
         std::printf("demo %d (%s) after %d steps (%.2f s)\n", demo, lab.demoName(), steps,
                     static_cast<double>(steps) * static_cast<double>(h));
-        std::printf("  bodies %d   awake %d   sleeping %d   islands %d\n", scene.bodyCount(),
-                    scene.awakeBodyCount(), scene.sleepManager().sleepingCount(scene.world()),
+        std::printf("  bodies %d   joints %d   awake %d   sleeping %d   islands %d\n", scene.bodyCount(),
+                    scene.jointCount(), scene.awakeBodyCount(), scene.sleepManager().sleepingCount(scene.world()),
                     scene.sleepManager().lastIslandCount());
         std::printf("  contacts %d   max penetration %.2f mm   kinetic energy %.6f J\n",
                     scene.contactPointCount(), static_cast<double>(scene.solver().stats().maxPenetration * Scalar(1000)),

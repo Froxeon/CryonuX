@@ -63,7 +63,23 @@ public:
 
     void solveVelocities(const SolverConfig& config);
 
+    /// 单次速度迭代。上层需要和关节交替迭代时用它。
+    void solveVelocitiesOnce();
+
+    /// 把约束里的累积冲量写回流形，供下一帧预热。
+    void writeBackImpulses();
+
     void solvePositions(const SolverConfig& config);
+
+    /// 单次位置迭代。
+    void solvePositionsOnce(const SolverConfig& config);
+
+    /// 统计用：上层自己掌控迭代循环时，把次数报给统计。
+    void reportIterationCounts(int velocityIterations, int positionIterations)
+    {
+        m_stats.velocityIterations = velocityIterations;
+        m_stats.positionIterations = positionIterations;
+    }
 
     const Stats& stats() const { return m_stats; }
 
