@@ -88,3 +88,37 @@ CRYO_TEST(Collision3Narrow, YawedBoxStillGivesFaceContact)
     CRYO_CHECK_APPROX_TOL(manifold.normal[1], 1.0, 1e-3);
     CRYO_CHECK(manifold.pointCount == 4);
 }
+
+CRYO_TEST(Collision3Narrow, CapsuleOnBoxKeepsContactOffCenter)
+{
+    // 回归：GJK 三角形最近点曾漏算重心权重，导致胶囊只有正对盒心时才算出接触
+    const Shape3 ground = Shape3::makeBox(Scalar(14), Scalar(0.5), Scalar(14));
+    const Shape3 capsule = Shape3::makeCapsule(Scalar(0.279), Scalar(0.45));
+
+    const double offsets[][2] = {{0.0, 0.0}, {0.5, 0.0}, {1.3, 0.8}, {2.6, 0.8}, {4.0, -3.0}, {8.0, 8.0}};
+    for (const auto& offset : offsets)
+    {
+        const Transform3 groundTransform = at(0, -0.5, 0);
+        const Transform3 capsuleTransform = at(offset[0], 0.679, offset[1]);
+        const Manifold3 manifold = collide3(capsule, capsuleTransform, ground, groundTransform);
+        CRYO_REQUIRE(manifold.pointCount == 1);
+        CRYO_CHECK_APPROX_TOL(manifold.points[0].separation, -0.05, 1e-3);
+        CRYO_CHECK_APPROX_TOL(manifold.normal[0], 0.0, 1e-4);
+        CRYO_CHECK_APPROX_TOL(manifold.normal[2], 0.0, 1e-4);
+    }
+}
+
+CRYO_TEST(Collision3Narrow, TiltedCapsuleOnBoxTouches)
+{
+    const Shape3 ground = Shape3::makeBox(Scalar(14), Scalar(0.5), Scalar(14));
+    const Shape3 capsule = Shape3::makeCapsule(Scalar(0.3), Scalar(0.5));
+
+    Transform3 capsuleTransform = at(1.7, 0.28, -1.1);
+    capsuleTransform.rotation =
+        Rotation3::fromAxisAngle(Vec3(Scalar(1), Scalar(0), Scalar(0)), Scalar(kPi) / Scalar(2));
+
+    const Manifold3 manifold = collide3(capsule, capsuleTransform, ground, at(0, -0.5, 0));
+    CRYO_REQUIRE(manifold.pointCount == 1);
+    CRYO_CHECK_APPROX_TOL(manifold.points[0].separation, -0.02, 1e-3);
+    CRYO_CHECK_APPROX_TOL(manifold.normal[1], -1.0, 1e-3);
+}

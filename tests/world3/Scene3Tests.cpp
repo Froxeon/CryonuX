@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cmath>
 
 #include "cryo/collision3/Shape3.h"
@@ -105,15 +106,21 @@ CRYO_TEST(World3Scene, FiveBoxStackStaysPut)
     scene.enableSleeping = false;
     makeGround(scene);
 
-    // 每层留 2 cm 间隙落下：测的是堆叠稳定性，不是 1 m 自由落体冲击
+    // 五层紧贴落下（整链 1 m 自由落体，冲击帧 4.4 m/s）：
+    // 块解让每个流形的 2~4 个法向行一次解到位，塔顶不再被顺序冲量顶起来。
     BodyHandle boxes[5];
     for (int i = 0; i < 5; ++i)
     {
-        boxes[i] = addDynamicBox(scene, Vec3(Scalar(0), Scalar(0.5) + Scalar(i) * Scalar(1.02), Scalar(0)),
+        boxes[i] = addDynamicBox(scene, Vec3(Scalar(0), Scalar(0.5) + Scalar(i), Scalar(0)),
                                  Vec3(Scalar(0.5), Scalar(0.5), Scalar(0.5)), Scalar(500));
     }
 
-    run(scene, Scalar(3));
+    Scalar peakUp = Scalar(0);
+    for (int step = 0; step < 360; ++step)
+    {
+        scene.subStep(kStep);
+        peakUp = std::max(peakUp, scene.getBody(boxes[4])->linearVelocity[1]);
+    }
 
     const Body3* top = scene.getBody(boxes[4]);
     CRYO_REQUIRE(top != nullptr);
@@ -122,8 +129,37 @@ CRYO_TEST(World3Scene, FiveBoxStackStaysPut)
     CRYO_CHECK(std::fabs(top->transform.position[0]) < Scalar(0.05));
     CRYO_CHECK(std::fabs(top->transform.position[2]) < Scalar(0.05));
     CRYO_CHECK(length(top->linearVelocity) < Scalar(0.05));
+    // 冲击帧塔顶的反向速度（曾达 1.27 m/s，块解后 ~0.96，迭代数拉到 60 才归零）
+    CRYO_CHECK(peakUp < Scalar(1.2));
 }
 
+CRYO_TEST(World3Scene, TiltedBoxRocksFlatOnGround)
+{
+    Scene3 scene;
+    scene.enableSleeping = false;
+    makeGround(scene);
+
+    // 8° 倾斜落下：落地先由 1~2 个点接触，靠块解的耦合项把它压回平躺
+    const Shape3 shape = Shape3::makeBox(Scalar(0.5), Scalar(0.5), Scalar(0.5));
+    BodyDef3 def;
+    def.setType(BodyType::Dynamic)
+        .setPosition(Vec3(Scalar(0), Scalar(0.7), Scalar(0)))
+        .setRotation(Rotation3::fromAxisAngle(Vec3(Scalar(0), Scalar(0), Scalar(1)), Scalar(0.14)))
+        .setMassData(computeMass(shape, Scalar(500)))
+        .setMaterial(Scalar(0.5), Scalar(0));
+    const BodyHandle handle = scene.createBody(def);
+    scene.setShape(handle, shape);
+
+    run(scene, Scalar(4));
+
+    const Body3* box = scene.getBody(handle);
+    CRYO_REQUIRE(box != nullptr);
+    const Vec3 up = box->transform.rotation.rotate(Vec3(Scalar(0), Scalar(1), Scalar(0)));
+    CRYO_CHECK(up[1] > Scalar(0.999));
+    CRYO_CHECK_APPROX_TOL(box->transform.position[1], 0.5, 0.02);
+    CRYO_CHECK(std::fabs(box->transform.position[0]) < Scalar(0.12));
+    CRYO_CHECK(length(box->linearVelocity) < Scalar(0.05));
+}
 CRYO_TEST(World3Scene, FrictionStopsSlidingBox)
 {
     Scene3 scene;
@@ -346,4 +382,53 @@ CRYO_TEST(World3Scene, DeterministicAcrossIdenticalRuns)
         CRYO_CHECK(first[i][1] == second[i][1]);
         CRYO_CHECK(first[i][2] == second[i][2]);
     }
+}
+
+CRYO_TEST(World3Scene, IslandDepthReflectsStackHeight)
+{
+    Scene3 scene;
+    scene.enableSleeping = false;
+    makeGround(scene);
+
+    for (int i = 0; i < 5; ++i)
+    {
+        addDynamicBox(scene, Vec3(Scalar(0), Scalar(0.5) + Scalar(i), Scalar(0)),
+                      Vec3(Scalar(0.5), Scalar(0.5), Scalar(0.5)), Scalar(500), Scalar(0.6));
+    }
+
+    run(scene, Scalar(0.5));
+
+    const ContactSolver3::Stats stats = scene.solver().stats();
+    // 五层塔加地面是一条接触链：只有一个岛，最深的接触在第四层之间
+    CRYO_CHECK(stats.islands == 1);
+    CRYO_CHECK(stats.maxIslandDepth == 4);
+}
+
+CRYO_TEST(World3Scene, FifteenLayerStackStaysStanding)
+{
+    Scene3 scene;
+    scene.enableSleeping = false;
+    makeGround(scene);
+
+    BodyHandle boxes[15];
+    for (int i = 0; i < 15; ++i)
+    {
+        // 每层留一点错位，避免完美对称掩盖真实的稳定性
+        boxes[i] = addDynamicBox(scene, Vec3(Scalar(0.004) * Scalar(i), Scalar(0.5) + Scalar(i), Scalar(0)),
+                                 Vec3(Scalar(0.5), Scalar(0.5), Scalar(0.5)), Scalar(500), Scalar(0.6));
+    }
+
+    run(scene, Scalar(4));
+
+    Scalar drift = Scalar(0);
+    for (BodyHandle handle : boxes)
+    {
+        const Body3* body = scene.getBody(handle);
+        drift = std::max(drift, std::fabs(body->transform.position[0]));
+        drift = std::max(drift, std::fabs(body->transform.position[2]));
+    }
+
+    // 深岛额外迭代之前这座塔会塌（横向漂移 2.5 m 量级）
+    CRYO_CHECK(drift < Scalar(1));
+    CRYO_CHECK(scene.kineticEnergy() < Scalar(2000));
 }

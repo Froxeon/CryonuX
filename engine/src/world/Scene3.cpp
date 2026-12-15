@@ -426,12 +426,17 @@ void Scene3::innerStep(Scalar h)
     m_solver.prepare(m_world, m_manifolds, solverConfig);
     m_jointSolver.prepare(m_jointSet, m_world, h);
 
-    // 5. 接触与关节交替迭代
+    // 5. 接触与关节交替迭代。深栈的岛会多拿几轮接触迭代（成本只在深岛），
+    //    关节仍然按配置轮数走，所以浅岛场景的总轮数与配置完全一致。
     const int velocityIterations = std::max(solverConfig.velocityIterations, 0);
-    for (int iteration = 0; iteration < velocityIterations; ++iteration)
+    const int velocityPasses = m_solver.velocityPassCount(velocityIterations);
+    for (int pass = 0; pass < velocityPasses; ++pass)
     {
         m_solver.solveVelocitiesOnce();
-        m_jointSolver.solveVelocitiesOnce();
+        if (pass < velocityIterations)
+        {
+            m_jointSolver.solveVelocitiesOnce();
+        }
     }
     m_solver.writeBackImpulses();
     m_jointSolver.writeBackImpulses();

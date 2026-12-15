@@ -9,4 +9,7 @@ if(WIN32)
 
     add_executable(cryo_solver_lab solver_lab/main.cpp)
     target_link_libraries(cryo_solver_lab PRIVATE cryo::engine user32 gdi32)
+
+    add_executable(cryo_sandbox3d sandbox3d/main.cpp)
+    target_link_libraries(cryo_sandbox3d PRIVATE cryo::engine user32 gdi32)
 endif()

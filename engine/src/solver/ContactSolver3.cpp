@@ -1,7 +1,9 @@
-#include "cryo/solver/ContactSolver3.h"
+#include"cryo/solver/ContactSolver3.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 
 #include "cryo/core/Scalar.h"
 
@@ -35,6 +37,72 @@ void buildTangentBasis(const Vec3& normal, Vec3& tangent1, Vec3& tangent2)
 
     tangent1 = normalized(cross(normal, helper));
     tangent2 = cross(normal, tangent1);
+}
+
+constexpr int kMaxBlockPoints = 4;
+
+/// 高斯消元解 k×k（k <= 4）线性系统，a 是行主序且会被就地破坏。
+/// 奇异或接近奇异返回 false —— 退化流形（例如三点共线）就退回累积冲量。
+bool solveSmallSystem(Scalar* a, Scalar* x, const Scalar* rhs, int k)
+{
+    Scalar b[kMaxBlockPoints];
+    for (int i = 0; i < k; ++i)
+    {
+        b[i] = rhs[i];
+        x[i] = Scalar(0);
+    }
+
+    for (int col = 0; col < k; ++col)
+    {
+        int pivot = col;
+        Scalar best = std::fabs(a[col * k + col]);
+        for (int row = col + 1; row < k; ++row)
+        {
+            const Scalar value = std::fabs(a[row * k + col]);
+            if (value > best)
+            {
+                best = value;
+                pivot = row;
+            }
+        }
+        if (best <= kEpsilon)
+        {
+            return false;
+        }
+        if (pivot != col)
+        {
+            for (int c = 0; c < k; ++c)
+            {
+                std::swap(a[col * k + c], a[pivot * k + c]);
+            }
+            std::swap(b[col], b[pivot]);
+        }
+        const Scalar diag = a[col * k + col];
+        for (int row = col + 1; row < k; ++row)
+        {
+            const Scalar factor = a[row * k + col] / diag;
+            if (factor == Scalar(0))
+            {
+                continue;
+            }
+            for (int c = col; c < k; ++c)
+            {
+                a[row * k + c] -= factor * a[col * k + c];
+            }
+            b[row] -= factor * b[col];
+        }
+    }
+
+    for (int i = k - 1; i >= 0; --i)
+    {
+        Scalar sum = b[i];
+        for (int c = i + 1; c < k; ++c)
+        {
+            sum -= a[i * k + c] * x[c];
+        }
+        x[i] = sum / a[i * k + i];
+    }
+    return true;
 }
 
 } // namespace
@@ -82,12 +150,25 @@ void ContactSolver3::applyRotationDelta(Body3& body, const Vec3& delta)
 void ContactSolver3::clear()
 {
     m_constraints.clear();
+    m_blocks.clear();
+    m_blockOrder.clear();
+    m_constraintOrder.clear();
+    m_islandParent.clear();
+    m_islandOffsets.clear();
+    m_islandMaxDepth.clear();
+    m_islandConverged.clear();
+    m_velocityPass = 0;
+
     m_stats = Stats{};
 }
 
 void ContactSolver3::prepare(World3& world, std::vector<Manifold3>& manifolds, const SolverConfig& config)
 {
+    m_baseVelocityIterations = std::max(config.velocityIterations, 0);
+    m_velocityPass = 0;
+
     m_constraints.clear();
+    m_blocks.clear();
     m_stats = Stats{};
 
     for (Manifold3& manifold : manifolds)
@@ -125,6 +206,8 @@ void ContactSolver3::prepare(World3& world, std::vector<Manifold3>& manifolds, c
         Vec3 tangent1;
         Vec3 tangent2;
         buildTangentBasis(manifold.normal, tangent1, tangent2);
+
+        const int blockFirst = static_cast<int>(m_constraints.size());
 
         for (int i = 0; i < manifold.pointCount; ++i)
         {
@@ -187,15 +270,261 @@ void ContactSolver3::prepare(World3& world, std::vector<Manifold3>& manifolds, c
 
             m_constraints.push_back(constraint);
         }
+
+        m_blocks.push_back(Block{blockFirst, manifold.pointCount});
     }
 
     m_stats.constraints = static_cast<int>(m_constraints.size());
+    buildIslands();
+}
+
+int ContactSolver3::findRoot(int index)
+{
+    int root = index;
+    while (m_islandParent[static_cast<std::size_t>(root)] != root)
+    {
+        root = m_islandParent[static_cast<std::size_t>(root)];
+    }
+    while (m_islandParent[static_cast<std::size_t>(index)] != root)
+    {
+        const int next = m_islandParent[static_cast<std::size_t>(index)];
+        m_islandParent[static_cast<std::size_t>(index)] = root;
+        index = next;
+    }
+    return root;
+}
+void ContactSolver3::buildIslands()
+{
+    m_blockOrder.clear();
+    m_constraintOrder.clear();
+    m_islandParent.clear();
+    m_islandOffsets.clear();
+    m_islandMaxDepth.clear();
+    m_islandConverged.clear();
+
+    m_islandOffsets.clear();
+    m_islandMaxDepth.clear();
+    m_islandConverged.clear();
+
+    m_stats.islands = 0;
+    m_stats.maxIslandDepth = 0;
+
+    if (m_blocks.empty())
+    {
+        return;
+    }
+
+    // ---- 1. 体去重：id 是稠密下标，可以当数组索引用 ----
+    std::uint32_t maxId = 0;
+    for (const Constraint& constraint : m_constraints)
+    {
+        maxId = std::max(maxId, constraint.bodyA->id);
+        maxId = std::max(maxId, constraint.bodyB->id);
+    }
+
+    std::vector<int> slotOf(static_cast<std::size_t>(maxId) + 1, -1);
+    std::vector<std::uint32_t> idOf;
+    std::vector<Body3*> bodyOf;
+    idOf.reserve(m_constraints.size() * 2);
+    bodyOf.reserve(m_constraints.size() * 2);
+
+    for (const Constraint& constraint : m_constraints)
+    {
+        Body3* pair[2] = {constraint.bodyA, constraint.bodyB};
+        for (Body3* body : pair)
+        {
+            if (slotOf[static_cast<std::size_t>(body->id)] < 0)
+            {
+                slotOf[static_cast<std::size_t>(body->id)] = static_cast<int>(idOf.size());
+                idOf.push_back(body->id);
+                bodyOf.push_back(body);
+            }
+        }
+    }
+
+    const int nodeCount = static_cast<int>(idOf.size());
+
+    // ---- 2. 岛分解：只并动态-动态，静态体不参与，否则整张地面会把所有岛连成一个 ----
+    m_islandParent.assign(static_cast<std::size_t>(maxId) + 1, -1);
+    for (const std::uint32_t id : idOf)
+    {
+        m_islandParent[static_cast<std::size_t>(id)] = static_cast<int>(id);
+    }
+    for (const Constraint& constraint : m_constraints)
+    {
+        if (!constraint.bodyA->isDynamic() || !constraint.bodyB->isDynamic())
+        {
+            continue;
+        }
+        const int rootA = findRoot(static_cast<int>(constraint.bodyA->id));
+        const int rootB = findRoot(static_cast<int>(constraint.bodyB->id));
+        if (rootA != rootB)
+        {
+            m_islandParent[static_cast<std::size_t>(rootB)] = rootA;
+        }
+    }
+
+    // ---- 3. 邻接表（CSR）：BFS 要沿流形往上找父体，只存邻居就够 ----
+    const int manifoldCount = static_cast<int>(m_blocks.size());
+    std::vector<int> offsets(static_cast<std::size_t>(nodeCount) + 1, 0);
+    for (const Block& block : m_blocks)
+    {
+        const Constraint& row = m_constraints[static_cast<std::size_t>(block.first)];
+        ++offsets[static_cast<std::size_t>(slotOf[static_cast<std::size_t>(row.bodyA->id)]) + 1];
+        ++offsets[static_cast<std::size_t>(slotOf[static_cast<std::size_t>(row.bodyB->id)]) + 1];
+    }
+    for (int slot = 0; slot < nodeCount; ++slot)
+    {
+        offsets[static_cast<std::size_t>(slot) + 1] += offsets[static_cast<std::size_t>(slot)];
+    }
+
+    std::vector<int> adjacency(static_cast<std::size_t>(2 * manifoldCount), 0);
+    std::vector<int> edgeCursor(offsets.begin(), offsets.end() - 1);
+    for (const Block& block : m_blocks)
+    {
+        const Constraint& row = m_constraints[static_cast<std::size_t>(block.first)];
+        const int slotA = slotOf[static_cast<std::size_t>(row.bodyA->id)];
+        const int slotB = slotOf[static_cast<std::size_t>(row.bodyB->id)];
+        adjacency[static_cast<std::size_t>(edgeCursor[static_cast<std::size_t>(slotA)]++)] = slotB;
+        adjacency[static_cast<std::size_t>(edgeCursor[static_cast<std::size_t>(slotB)]++)] = slotA;
+    }
+
+    // ---- 4. 接触深度 BFS：静态/运动学体当种子；
+    //         没有静态锚点的浮空堆各自起一个新源，保证深度是相对量（地面接触天然为 0） ----
+
+    std::vector<int> depth(static_cast<std::size_t>(nodeCount), -1);
+    std::vector<int> queue;
+    queue.reserve(static_cast<std::size_t>(nodeCount));
+
+    for (int slot = 0; slot < nodeCount; ++slot)
+    {
+        if (!bodyOf[static_cast<std::size_t>(slot)]->isDynamic())
+        {
+            depth[static_cast<std::size_t>(slot)] = 0;
+            queue.push_back(slot);
+        }
+    }
+
+    std::size_t head = 0;
+    for (;;)
+    {
+        while (head < queue.size())
+        {
+            const int node = queue[head++];
+            for (int edge = offsets[static_cast<std::size_t>(node)]; edge < offsets[static_cast<std::size_t>(node) + 1];
+                 ++edge)
+            {
+                const int next = adjacency[static_cast<std::size_t>(edge)];
+                if (depth[static_cast<std::size_t>(next)] >= 0)
+                {
+                    continue;
+                }
+                depth[static_cast<std::size_t>(next)] = depth[static_cast<std::size_t>(node)] + 1;
+                queue.push_back(next);
+            }
+        }
+
+        int seed = -1;
+        for (int slot = 0; slot < nodeCount && seed < 0; ++slot)
+        {
+            if (depth[static_cast<std::size_t>(slot)] < 0)
+            {
+                seed = slot;
+            }
+        }
+        if (seed < 0)
+        {
+            break;
+        }
+        depth[static_cast<std::size_t>(seed)] = 0;
+        queue.push_back(seed);
+    }
+
+
+    // ---- 5. 给每个块贴上（岛, 深度）：深度取两端较小者，地面接触天然是 0 ----
+    std::vector<int> islandRoots;
+    for (Block& block : m_blocks)
+    {
+        const Constraint& row = m_constraints[static_cast<std::size_t>(block.first)];
+        const int slotA = slotOf[static_cast<std::size_t>(row.bodyA->id)];
+        const int slotB = slotOf[static_cast<std::size_t>(row.bodyB->id)];
+        block.depth = std::min(depth[static_cast<std::size_t>(slotA)], depth[static_cast<std::size_t>(slotB)]);
+        m_stats.maxIslandDepth = std::max(m_stats.maxIslandDepth, block.depth);
+
+        Body3* dynamicBody = row.bodyA->isDynamic() ? row.bodyA : row.bodyB;
+        const int root = findRoot(static_cast<int>(dynamicBody->id));
+        int islandIndex = -1;
+        for (std::size_t i = 0; i < islandRoots.size(); ++i)
+        {
+            if (islandRoots[i] == root)
+            {
+                islandIndex = static_cast<int>(i);
+                break;
+            }
+        }
+        if (islandIndex < 0)
+        {
+            islandIndex = static_cast<int>(islandRoots.size());
+            islandRoots.push_back(root);
+        }
+        block.island = islandIndex;
+    }
+    m_stats.islands = static_cast<int>(islandRoots.size());
+
+    // ---- 6. 求解顺序：先按岛分组，岛内按深度自底向上，层与层之间就是冲击传播的方向 ----
+    m_blockOrder.resize(m_blocks.size());
+    for (std::size_t i = 0; i < m_blockOrder.size(); ++i)
+    {
+        m_blockOrder[i] = static_cast<int>(i);
+    }
+    std::stable_sort(m_blockOrder.begin(), m_blockOrder.end(), [this](int lhs, int rhs) {
+        const Block& a = m_blocks[static_cast<std::size_t>(lhs)];
+        const Block& b = m_blocks[static_cast<std::size_t>(rhs)];
+        if (a.island != b.island)
+        {
+            return a.island < b.island;
+        }
+        if (a.depth != b.depth)
+        {
+            return a.depth < b.depth;
+        }
+        return lhs < rhs;
+    });
+    // ---- 7. 岛区间：块已按（岛, 深度）排好，同一个岛在 m_blockOrder 里是连续的一段 ----
+    const int islandCount = static_cast<int>(islandRoots.size());
+    m_islandOffsets.assign(static_cast<std::size_t>(islandCount) + 1, 0);
+    m_islandMaxDepth.assign(static_cast<std::size_t>(islandCount), 0);
+    for (int k = 0; k < manifoldCount; ++k)
+    {
+        const Block& block = m_blocks[static_cast<std::size_t>(m_blockOrder[static_cast<std::size_t>(k)])];
+        ++m_islandOffsets[static_cast<std::size_t>(block.island) + 1];
+        int& islandDepth = m_islandMaxDepth[static_cast<std::size_t>(block.island)];
+        islandDepth = std::max(islandDepth, block.depth);
+    }
+    for (int island = 0; island < islandCount; ++island)
+    {
+        m_islandOffsets[static_cast<std::size_t>(island) + 1] += m_islandOffsets[static_cast<std::size_t>(island)];
+    }
+    m_islandConverged.assign(static_cast<std::size_t>(islandCount), 0);
+
+    // ---- 8. 位置修正走同一个顺序，两个阶段的传播方向保持一致 ----
+    m_constraintOrder.clear();
+    m_constraintOrder.reserve(m_constraints.size());
+    for (const int index : m_blockOrder)
+    {
+        const Block& block = m_blocks[static_cast<std::size_t>(index)];
+        for (int i = 0; i < block.count; ++i)
+        {
+            m_constraintOrder.push_back(block.first + i);
+        }
+    }
 }
 
 void ContactSolver3::solveVelocities(const SolverConfig& config)
 {
     const int iterations = std::max(config.velocityIterations, 0);
-    for (int iteration = 0; iteration < iterations; ++iteration)
+    const int passes = velocityPassCount(iterations);
+    for (int pass = 0; pass < passes; ++pass)
     {
         solveVelocitiesOnce();
     }
@@ -203,44 +532,275 @@ void ContactSolver3::solveVelocities(const SolverConfig& config)
     m_stats.velocityIterations = iterations;
 }
 
-void ContactSolver3::solveVelocitiesOnce()
+int ContactSolver3::islandIterationBudget(std::size_t island) const
 {
-    for (Constraint& constraint : m_constraints)
+    const int depth = m_islandMaxDepth[island];
+    const int extra = std::max(depth - 2, 0) * m_stackIterationBoost;
+    const int cap = m_baseVelocityIterations * m_stackIterationCap;
+    return std::min(m_baseVelocityIterations + extra, cap);
+}
+
+int ContactSolver3::velocityPassCount(int baseIterations) const
+{
+    int passes = baseIterations;
+    for (std::size_t island = 0; island < m_islandMaxDepth.size(); ++island)
     {
-        // ---- 法向：累积冲量不允许变负（接触只能推） ----
-        Vec3 relative = relativeVelocity(constraint);
-        const Scalar normalVelocity = dot(relative, constraint.normal);
-        Scalar delta = constraint.normalMass * (constraint.velocityBias - normalVelocity);
-        Scalar newNormal = constraint.normalImpulse + delta;
-        if (newNormal < Scalar(0))
+        const int depth = m_islandMaxDepth[island];
+        const int extra = std::max(depth - 2, 0) * m_stackIterationBoost;
+        const int cap = baseIterations * m_stackIterationCap;
+        passes = std::max(passes, std::min(baseIterations + extra, cap));
+    }
+    return passes;
+}
+void ContactSolver3::solveNormalSingle(Constraint& constraint)
+{
+    // ---- 法向：累积冲量不允许变负（接触只能推） ----
+    const Vec3 relative = relativeVelocity(constraint);
+    const Scalar normalVelocity = dot(relative, constraint.normal);
+    const Scalar delta = constraint.normalMass * (constraint.velocityBias - normalVelocity);
+    Scalar newNormal = constraint.normalImpulse + delta;
+    if (newNormal < Scalar(0))
+    {
+        newNormal = Scalar(0);
+    }
+    const Scalar applied = newNormal - constraint.normalImpulse;
+    constraint.normalImpulse = newNormal;
+    applyImpulse(constraint, constraint.normal * applied);
+}
+
+void ContactSolver3::solveFriction(Constraint& constraint)
+{
+    // ---- 切向：两个正交方向各自夹在库仑锥内（box friction 近似） ----
+    const Scalar maxFriction = constraint.friction * constraint.normalImpulse;
+
+    Vec3 relative = relativeVelocity(constraint);
+    const Scalar tangentVelocity1 = dot(relative, constraint.tangent1);
+    Scalar newTangent1 = constraint.tangentImpulse1 - constraint.tangentMass1 * tangentVelocity1;
+    newTangent1 = std::max(-maxFriction, std::min(maxFriction, newTangent1));
+    const Scalar tangentDelta1 = newTangent1 - constraint.tangentImpulse1;
+    constraint.tangentImpulse1 = newTangent1;
+    applyImpulse(constraint, constraint.tangent1 * tangentDelta1);
+
+    relative = relativeVelocity(constraint);
+    const Scalar tangentVelocity2 = dot(relative, constraint.tangent2);
+    Scalar newTangent2 = constraint.tangentImpulse2 - constraint.tangentMass2 * tangentVelocity2;
+    newTangent2 = std::max(-maxFriction, std::min(maxFriction, newTangent2));
+    const Scalar tangentDelta2 = newTangent2 - constraint.tangentImpulse2;
+    constraint.tangentImpulse2 = newTangent2;
+    applyImpulse(constraint, constraint.tangent2 * tangentDelta2);
+}
+
+void ContactSolver3::solveBlockNormals(Block& block)
+{
+    const int count = block.count;
+    if (count < 2 || count > kMaxBlockPoints)
+    {
+        return;
+    }
+
+    // 耦合项 n_i · ((I⁻¹ (r_j × n_j)) × r_i)：每点只解一次惯性，n² 项都在它上面拼
+    Vec3 angularA[kMaxBlockPoints];
+    Vec3 angularB[kMaxBlockPoints];
+    for (int j = 0; j < count; ++j)
+    {
+        Constraint& point = m_constraints[static_cast<std::size_t>(block.first + j)];
+        const Vec3 zero(Scalar(0), Scalar(0), Scalar(0));
+        angularA[j] = point.bodyA->isDynamic()
+                          ? point.bodyA->inertiaWorld.solve(angularCross(point.rA, point.normal)).value
+                          : zero;
+        angularB[j] = point.bodyB->isDynamic()
+                          ? point.bodyB->inertiaWorld.solve(angularCross(point.rB, point.normal)).value
+                          : zero;
+    }
+
+    Scalar k[kMaxBlockPoints][kMaxBlockPoints];
+    Scalar freeVelocity[kMaxBlockPoints];
+    for (int i = 0; i < count; ++i)
+    {
+        Constraint& row = m_constraints[static_cast<std::size_t>(block.first + i)];
+        Scalar applied = Scalar(0);
+        for (int j = 0; j < count; ++j)
         {
-            newNormal = Scalar(0);
+            Constraint& col = m_constraints[static_cast<std::size_t>(block.first + j)];
+            Scalar entry = row.invMassA + row.invMassB;
+            entry += dot(row.normal, cross(angularA[j], row.rA));
+            entry += dot(row.normal, cross(angularB[j], row.rB));
+            k[i][j] = entry;
+            applied += entry * col.normalImpulse;
         }
-        delta = newNormal - constraint.normalImpulse;
-        constraint.normalImpulse = newNormal;
-        applyImpulse(constraint, constraint.normal * delta);
+        // 从实测速度里扣掉已累积的冲量，剩下的就是"零冲量时"的速度
+        freeVelocity[i] = dot(relativeVelocity(row), row.normal) - row.velocityBias - applied;
+    }
 
-        // ---- 切向：两个正交方向各自夹在库仑锥内（box friction 近似） ----
-        const Scalar maxFriction = constraint.friction * constraint.normalImpulse;
+    // 静置堆叠绝大多数是"全点激活"：先试全集，再按位枚举其余子集
+    int order[1 << kMaxBlockPoints];
+    int orderCount = 0;
+    const int fullMask = (1 << count) - 1;
+    order[orderCount++] = fullMask;
+    for (int mask = 1; mask < fullMask; ++mask)
+    {
+        order[orderCount++] = mask;
+    }
 
-        relative = relativeVelocity(constraint);
-        const Scalar tangentVelocity1 = dot(relative, constraint.tangent1);
-        Scalar newTangent1 = constraint.tangentImpulse1 - constraint.tangentMass1 * tangentVelocity1;
-        newTangent1 = std::max(-maxFriction, std::min(maxFriction, newTangent1));
-        const Scalar tangentDelta1 = newTangent1 - constraint.tangentImpulse1;
-        constraint.tangentImpulse1 = newTangent1;
-        applyImpulse(constraint, constraint.tangent1 * tangentDelta1);
+    Scalar solution[kMaxBlockPoints];
+    bool solved = false;
 
-        relative = relativeVelocity(constraint);
-        const Scalar tangentVelocity2 = dot(relative, constraint.tangent2);
-        Scalar newTangent2 = constraint.tangentImpulse2 - constraint.tangentMass2 * tangentVelocity2;
-        newTangent2 = std::max(-maxFriction, std::min(maxFriction, newTangent2));
-        const Scalar tangentDelta2 = newTangent2 - constraint.tangentImpulse2;
-        constraint.tangentImpulse2 = newTangent2;
-        applyImpulse(constraint, constraint.tangent2 * tangentDelta2);
+    for (int attempt = 0; attempt < orderCount && !solved; ++attempt)
+    {
+        const int mask = order[attempt];
+        int activeIndex[kMaxBlockPoints];
+        int activeCount = 0;
+        for (int i = 0; i < count; ++i)
+        {
+            if ((mask & (1 << i)) != 0)
+            {
+                activeIndex[activeCount++] = i;
+            }
+        }
+
+        Scalar matrix[kMaxBlockPoints * kMaxBlockPoints];
+        Scalar rhs[kMaxBlockPoints];
+        Scalar x[kMaxBlockPoints];
+        for (int row = 0; row < activeCount; ++row)
+        {
+            rhs[row] = -freeVelocity[activeIndex[row]];
+            for (int col = 0; col < activeCount; ++col)
+            {
+                matrix[row * activeCount + col] = k[activeIndex[row]][activeIndex[col]];
+            }
+        }
+        if (!solveSmallSystem(matrix, x, rhs, activeCount))
+        {
+            continue;
+        }
+
+        bool feasible = true;
+        for (int row = 0; row < activeCount && feasible; ++row)
+        {
+            feasible = x[row] >= Scalar(-1e-6);
+        }
+        if (!feasible)
+        {
+            continue;
+        }
+
+        for (int i = 0; i < count; ++i)
+        {
+            solution[i] = Scalar(0);
+        }
+        for (int row = 0; row < activeCount; ++row)
+        {
+            solution[activeIndex[row]] = std::max(x[row], Scalar(0));
+        }
+
+        // 未激活的点必须已经在分离：v_i >= 0
+        for (int i = 0; i < count && feasible; ++i)
+        {
+            bool isActive = false;
+            for (int row = 0; row < activeCount; ++row)
+            {
+                if (activeIndex[row] == i)
+                {
+                    isActive = true;
+                    break;
+                }
+            }
+            if (isActive)
+            {
+                continue;
+            }
+            Scalar v = freeVelocity[i];
+            for (int row = 0; row < activeCount; ++row)
+            {
+                v += k[i][activeIndex[row]] * solution[activeIndex[row]];
+            }
+            feasible = v >= Scalar(-1e-5);
+        }
+
+        solved = feasible;
+    }
+
+    if (!solved)
+    {
+        // 退化情形（例如四点共线）：本轮不动，让后续迭代和位置修正兜底
+        return;
+    }
+
+    for (int i = 0; i < count; ++i)
+    {
+        Constraint& row = m_constraints[static_cast<std::size_t>(block.first + i)];
+        const Scalar delta = solution[i] - row.normalImpulse;
+        row.normalImpulse = solution[i];
+        applyImpulse(row, row.normal * delta);
     }
 }
 
+void ContactSolver3::solveBlock(Block& block)
+{
+    if (block.count == 1)
+    {
+        solveNormalSingle(m_constraints[static_cast<std::size_t>(block.first)]);
+    }
+    else
+    {
+        solveBlockNormals(block);
+    }
+
+    for (int i = 0; i < block.count; ++i)
+    {
+        solveFriction(m_constraints[static_cast<std::size_t>(block.first + i)]);
+    }
+}
+
+void ContactSolver3::solveVelocitiesOnce()
+{
+    // 岛之间没有共享的动态体，互不影响，可以各按各的深度取轮数：
+    // 深栈多迭代（10 层塔静置残余动能随迭代翻倍从 32 J 掉到 8 J），
+    // 浅接触拿基础轮数就够，成本不跟着塔高线性涨。
+    ++m_velocityPass;
+    for (std::size_t island = 0; island + 1 < m_islandOffsets.size(); ++island)
+    {
+        if (m_islandConverged[island] != 0)
+        {
+            continue;
+        }
+        if (m_velocityPass > islandIterationBudget(island))
+        {
+            continue;
+        }
+
+        // 区间内的块按深度排好了：地面那一层先解，冲量顺着堆叠往上走一轮就到顶
+        for (int k = m_islandOffsets[island]; k < m_islandOffsets[island + 1]; ++k)
+        {
+            solveBlock(m_blocks[static_cast<std::size_t>(m_blockOrder[static_cast<std::size_t>(k)])]);
+        }
+
+        // 基础轮数跑完之后再看残差：已经压不住了就不要再烧额外迭代。
+        // 提前退出只砍"额外"那部分，绝不会让任何岛少于配置轮数。
+        if (m_velocityPass >= m_baseVelocityIterations && m_residualTolerance > Scalar(0) &&
+            islandResidual(island) <= m_residualTolerance)
+        {
+            m_islandConverged[island] = 1;
+        }
+    }
+}
+
+Scalar ContactSolver3::islandResidual(std::size_t island) const
+{
+    Scalar residual = Scalar(0);
+    for (int k = m_islandOffsets[island]; k < m_islandOffsets[island + 1]; ++k)
+    {
+        const Block& block = m_blocks[static_cast<std::size_t>(m_blockOrder[static_cast<std::size_t>(k)])];
+        for (int i = 0; i < block.count; ++i)
+        {
+            const Constraint& row = m_constraints[static_cast<std::size_t>(block.first + i)];
+            // 只统计"仍然在互相压进去"的分量，已经分离或刚好到位的接触残差为 0
+            const Scalar violated = row.velocityBias - dot(relativeVelocity(row), row.normal);
+            residual = std::max(residual, violated);
+        }
+    }
+    return residual;
+}
 void ContactSolver3::writeBackImpulses()
 {
     Scalar totalImpulse = Scalar(0);
@@ -267,8 +827,10 @@ void ContactSolver3::solvePositions(const SolverConfig& config)
 
 void ContactSolver3::solvePositionsOnce(const SolverConfig& config)
 {
-    for (Constraint& constraint : m_constraints)
+    for (const int constraintIndex : m_constraintOrder)
     {
+        Constraint& constraint = m_constraints[static_cast<std::size_t>(constraintIndex)];
+
         const Vec3 pointA = constraint.bodyA->transform.transformPoint(constraint.localAnchorA);
         const Vec3 pointB = constraint.bodyB->transform.transformPoint(constraint.localAnchorB);
 

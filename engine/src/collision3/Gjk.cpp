@@ -87,10 +87,11 @@ void closestOnTriangle(const Vec3& p0, const Vec3& p1, const Vec3& p2, Scalar& u
         const Scalar s0 = Scalar(1) - s - t;
         if (s0 >= Scalar(0) && s >= Scalar(0) && t >= Scalar(0))
         {
+            u = s0;
+            v = s;
+            w = t;
             return;
         }
-        // s0/s/t 合法则上面的 return 已经返回，这里不需要额外处理
-        (void)s0;
     }
 
     Scalar t01 = Scalar(0);
