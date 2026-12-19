@@ -56,6 +56,11 @@ void BroadPhase3::setAabb(ColliderId id, const Aabb3& aabb)
     proxy.id = id;
     proxy.tight = aabb;
     proxy.active = true;
+    if (proxy.live < 0)
+    {
+        proxy.live = static_cast<int>(m_liveIndices.size());
+        m_liveIndices.push_back(static_cast<int>(id.index));
+    }
 
     if (proxy.leaf >= 0 && proxy.fat.contains(aabb))
     {
@@ -102,6 +107,14 @@ void BroadPhase3::remove(ColliderId id)
         freeNode(proxy.leaf);
         proxy.leaf = -1;
     }
+    if (proxy.live >= 0)
+    {
+        const int moved = m_liveIndices.back();
+        m_liveIndices[static_cast<std::size_t>(proxy.live)] = moved;
+        m_proxies[static_cast<std::size_t>(moved)].live = proxy.live;
+        m_liveIndices.pop_back();
+        proxy.live = -1;
+    }
     proxy.active = false;
 }
 
@@ -109,7 +122,7 @@ void BroadPhase3::clear()
 {
     m_proxies.clear();
     m_nodes.clear();
-    m_leafOrder.clear();
+    m_liveIndices.clear();
     m_root = -1;
     m_freeList = -1;
     m_nodeCount = 0;
@@ -120,33 +133,56 @@ void BroadPhase3::clear()
 void BroadPhase3::computePairs(std::vector<std::pair<ColliderId, ColliderId>>& pairs)
 {
     pairs.clear();
+    beginPairs();
+    queryPairRange(0, liveProxyCount(), pairs);
+    sortPairs(pairs);
+    endPairs(pairs);
+}
 
+void BroadPhase3::beginPairs()
+{
     m_stats.pairCount = 0;
     m_stats.proxyCount = 0;
     m_stats.nodeCount = m_nodeCount;
     m_stats.treeHeight = (m_root >= 0) ? m_nodes[m_root].height : 0;
     m_stats.reinsertCount = m_pendingReinserts;
     m_pendingReinserts = 0;
+}
 
-    m_leafOrder.clear();
-    for (int i = 0; i < static_cast<int>(m_proxies.size()); ++i)
+void BroadPhase3::queryPairRange(int begin, int end, std::vector<std::pair<ColliderId, ColliderId>>& pairs)
+{
+    // 活代理表的一段：树只读，各段之间没有任何共享写，可以放心并行。
+    const int live = liveProxyCount();
+    begin = std::max(begin, 0);
+    end = std::min(end, live);
+    for (int position = begin; position < end; ++position)
     {
-        if (m_proxies[i].active && m_proxies[i].leaf >= 0)
+        const int index = m_liveIndices[static_cast<std::size_t>(position)];
+        if (m_proxies[static_cast<std::size_t>(index)].leaf >= 0)
         {
-            m_leafOrder.push_back(i);
-            ++m_stats.proxyCount;
+            queryLeaf(m_root, index, pairs);
         }
     }
+}
 
-    for (int index : m_leafOrder)
-    {
-        queryLeaf(m_root, index, pairs);
-    }
-
-    // 树的结构依赖插入顺序，配对先按 index 排一遍，保证不同帧、不同平台
-    // 拿到的接触顺序一致（确定性的前提之一是约束顺序一致）。
+void BroadPhase3::sortPairs(std::vector<std::pair<ColliderId, ColliderId>>& pairs)
+{
+    // 树的结构依赖插入顺序，配对先按 index 排一遍，保证不同帧、不同平台、
+    // 不同线程数拿到的接触顺序一致（确定性的前提之一是约束顺序一致）。
     std::sort(pairs.begin(), pairs.end(), pairLess);
+}
 
+void BroadPhase3::endPairs(std::vector<std::pair<ColliderId, ColliderId>>& pairs)
+{
+    int live = 0;
+    for (const int index : m_liveIndices)
+    {
+        if (m_proxies[static_cast<std::size_t>(index)].leaf >= 0)
+        {
+            ++live;
+        }
+    }
+    m_stats.proxyCount = live;
     m_stats.pairCount = static_cast<int>(pairs.size());
 }
 

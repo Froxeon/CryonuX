@@ -37,6 +37,7 @@ target_compile_definitions(cryo_math INTERFACE
 # ---------------------------------------------------------------------------
 add_library(cryo_engine STATIC
     engine/src/Version.cpp
+    engine/src/core/ThreadPool.cpp
     engine/src/collision/BroadPhase.cpp
     engine/src/collision/CollisionWorld.cpp
     engine/src/collision/ContactCache.cpp
@@ -58,7 +59,8 @@ add_library(cryo_engine STATIC
     engine/src/world/Scene3.cpp)
 add_library(cryo::engine ALIAS cryo_engine)
 
-target_link_libraries(cryo_engine PUBLIC cryo_math)
+find_package(Threads REQUIRED)
+target_link_libraries(cryo_engine PUBLIC cryo_math Threads::Threads)
 
 # ---------------------------------------------------------------------------
 # 测试与基准

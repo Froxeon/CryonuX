@@ -1,8 +1,11 @@
 #pragma once
 
+#include <functional>
+#include <utility>
 #include <vector>
 
 #include "cryo/collision3/Manifold3.h"
+#include "cryo/core/ThreadPool.h"
 #include "cryo/dynamics/World.h"
 #include "cryo/solver/ContactSolver.h"
 
@@ -45,6 +48,35 @@ public:
     void solvePositions(const SolverConfig& config);
     void solvePositionsOnce(const SolverConfig& config);
 
+    // ---- 岛粒度入口：Scene3 用它把接触和关节放进同一个并行单元 ----
+
+    /// 关节连接。Scene3 每步在 prepare 之前填：两端会被并进同一个岛，
+    /// 只靠关节相连、彼此不接触的体因此也有岛（否则那些关节无处安放）。
+    /// 静态体只挂节点、不参与合并，否则整张地面会把所有岛连成一个。
+    void setIslandLinks(std::vector<std::pair<Body3*, Body3*>> links);
+
+    /// 岛数（含只由关节连成的岛）。
+    int islandCount() const { return static_cast<int>(m_islandMaxDepth.size()); }
+
+    /// 体 id → 岛下标；不在任何岛里的体（静态体、未参与求解的动态体）为 -1。
+    const std::vector<int>& bodyIsland() const { return m_bodyIsland; }
+
+    /// 一个岛这个 pass 的迭代预算。
+    int islandBudget(int island) const { return islandIterationBudget(static_cast<std::size_t>(island)); }
+
+    /// 解一个岛的一轮速度迭代；pass 从 0 开始计。
+    void solveIslandVelocities(int island, int pass);
+
+    /// 解一个岛的一轮位置修正。
+    void solveIslandPositions(int island);
+    /// 把 [0, islandCount) 切成工作段并行跑 fn(beginIsland, endIsland)。
+    /// 权重 = 接触块 × 预算 + extraWork[岛]（关节行数由调用方填），整岛不跨段。
+    /// 线程数为 1、或工作量不够摊平派发开销时直接内联执行。
+    void parallelForIslands(const std::vector<long long>& extraWork, const std::function<void(int, int)>& fn);
+
+    /// 全场景共用的线程池：岛并行和窄相并行都用它，线程数只需要设一次。
+    ThreadPool& pool() { return m_pool; }
+    const ThreadPool& pool() const { return m_pool; }
 
     /// 深栈迭代预算：深度 d 的岛额外多拿 (d-2)*boostPerDepth 轮速度迭代，
     /// 总轮数封顶在基础轮数的 capMultiplier 倍。
@@ -66,6 +98,13 @@ public:
     }
 
     Scalar residualTolerance() const { return m_residualTolerance; }
+
+    /// 求解线程数（含调用线程）。1 = 单线程顺序求解；> 1 时按岛切段并行。
+    /// 岛之间不共享动态刚体，切法只决定谁算哪一段，段内运算顺序不变，
+    /// 所以结果与线程数无关。
+    void setThreadCount(int threadCount) { m_pool.resize(threadCount); }
+
+    int threadCount() const { return m_pool.threadCount(); }
     void reportIterationCounts(int velocityIterations, int positionIterations)
     {
         m_stats.velocityIterations = velocityIterations;
@@ -77,6 +116,9 @@ public:
     void clear();
 
 private:
+    /// 一个流形最多 4 个接触点：块解的最大阶数，也是 Block 里定长缓存的大小。
+    static constexpr int kMaxBlockPoints = 4;
+
     struct Constraint
     {
         Body3* bodyA{nullptr};
@@ -116,6 +158,19 @@ private:
         int island{0};
         /// 接触深度：直接压在地面/静态体上为 0，往上每跨一个流形加一。
         int depth{0};
+        /// 法向耦合缓存在 m_blockMass 里的下标；单点块没有（-1）。
+        /// 缓存单独放，Block 才能保持 20 字节——大多数块是单点，被撑大等于白拉缓存行。
+        int massCache{-1};
+    };
+
+    /// 法向耦合矩阵与角向耦合向量。这些量只由 r、法线、质量、世界惯量决定，
+    /// 整个速度迭代阶段一个比特都不会变，所以 prepare 里算一次、所有 pass 复用：
+    /// 原来每块每 pass 要重做 2×count 次惯性求解 + count² 组叉积点乘。
+    struct BlockMassCache
+    {
+        Vec3 angularA[kMaxBlockPoints];
+        Vec3 angularB[kMaxBlockPoints];
+        Scalar normalK[kMaxBlockPoints][kMaxBlockPoints];
     };
 
     static Vec3 anchorOffset(const Body3& body, const Vec3& localAnchor);
@@ -146,6 +201,44 @@ private:
     /// 解一个块：法向（单点直接投影 / 多点块解）+ 各点摩擦。
     void solveBlock(Block& block);
 
+    /// 解一段岛 [beginIsland, endIsland) 的速度迭代；并行时每个线程只拿一段。
+    void solveIslandRange(int beginIsland, int endIsland);
+
+    /// 按工作量把岛切成 chunks 段（整岛不跨段），写入 m_chunkOffsets。
+    void buildIslandPartition(int chunks, const std::vector<long long>& extraWork);
+
+    /// 解一条约束的位置修正。
+    void solvePositionConstraint(Constraint& constraint, const SolverConfig& config);
+
+    /// 预算法向耦合矩阵：prepare 里每块做一次，之后所有 pass 只读。
+    void cacheBlockMass(Block& block);    /// prepare 的工作表：一个被采纳的流形一行。第一趟串行只数点、算前缀和，
+    /// 第二趟并行按行填 Constraint（纯读刚体状态、纯写自己那段数组）。
+    struct PrepareItem
+    {
+        Manifold3* manifold{nullptr};
+        Body3* bodyA{nullptr};
+        Body3* bodyB{nullptr};
+        int first{0};
+        /// 多点块在这块工作表里的耦合缓存下标；单点块为 -1。
+        int massIndex{-1};
+        Vec3 tangent1{};
+        Vec3 tangent2{};
+        Scalar friction{0};
+        Scalar restitution{0};
+        Scalar invMassA{0};
+        Scalar invMassB{0};
+    };
+
+    /// 并行填充：把 m_prepareItems[begin, end) 各自的约束写进 m_constraints。
+    void fillConstraintRange(int begin, int end);
+
+    /// 串行收尾：按原顺序算速度偏置、施加预热冲量、统计穿透。
+    /// 必须留在串行且保持原顺序——预热冲量会改刚体速度，后一条约束的偏置看得见它。
+    void finishConstraintBias();
+
+    /// 这个 pass 的约束量够不够分摊线程调度开销。
+    bool parallelWorkEnough() const;
+
     /// 某个岛这一步的迭代预算：(d-2)*boost 附加轮，封顶 cap 倍基础轮数。
     int islandIterationBudget(std::size_t island) const;
 
@@ -154,6 +247,16 @@ private:
 
     std::vector<Constraint> m_constraints;
     std::vector<Block> m_blocks;
+    /// 多点块的法向耦合缓存，按块顺序紧凑存放（单点块不占位）。
+    std::vector<BlockMassCache> m_blockMass;
+    /// prepare 的两趟缓冲：工作表 + 每行的约束区间。
+    std::vector<PrepareItem> m_prepareItems;
+    /// prepare 存下的配置：岛粒度入口不带参数，位置修正要用它。
+    SolverConfig m_config{};
+    /// 关节连接（Scene3 每步填）：两端并进同一个岛，让只靠关节相连的体也有岛。
+    std::vector<std::pair<Body3*, Body3*>> m_islandLinks;
+    /// 体 id → 岛下标，-1 表示不在任何岛里。
+    std::vector<int> m_bodyIsland;
     /// 求解顺序：按（岛编号, 深度, 建块顺序）稳定排序后的块下标序列，同岛的块连续。
     std::vector<int> m_blockOrder;
     /// 同一顺序展开成约束下标，位置修正也走它，保证两个阶段的传播方向一致。
@@ -163,6 +266,9 @@ private:
     std::vector<int> m_islandOffsets;
     /// 每个岛的最大接触深度，决定这个岛给多少轮速度迭代。
     std::vector<int> m_islandMaxDepth;
+    /// 岛的约束区间：m_constraintOrder 里第 i 个岛占
+    /// [m_islandConstraintOffsets[i], m_islandConstraintOffsets[i + 1])。
+    std::vector<int> m_islandConstraintOffsets;
     int m_stackIterationBoost{4};
     int m_stackIterationCap{3};
     /// 本步的基础速度迭代轮数（prepare 时从配置取），以及当前已经跑完的轮次。
@@ -170,7 +276,13 @@ private:
     int m_velocityPass{0};
     /// 本步已经提前收敛的岛（残差低于容忍值），后续 pass 不再派迭代。
     std::vector<unsigned char> m_islandConverged;
+    /// 按工作量切出来的岛段边界：第 c 段是 [m_chunkOffsets[c], m_chunkOffsets[c + 1])。
+    std::vector<int> m_chunkOffsets;
+    /// 岛工作量前缀和（预算轮数 × 块数），切段时用。
+    std::vector<long long> m_islandWork;
     Scalar m_residualTolerance{Scalar(0)};
+
+    ThreadPool m_pool;
 
     Stats m_stats;
 };

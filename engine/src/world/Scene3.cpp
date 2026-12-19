@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 #include "cryo/collision3/NarrowPhase3.h"
 #include "cryo/core/Types.h"
@@ -9,6 +10,45 @@
 
 namespace cryo
 {
+
+namespace
+{
+
+/// 一对窄相（GJK + EPA）比解一条接触约束重一个量级，门槛可以比求解器低得多。
+constexpr int kNarrowPhaseParallelThreshold = 64;
+
+/// 宽相配对的门槛（活代理数）。切段本身很便宜，但段太少不如不切。
+constexpr int kBroadPhaseParallelThreshold = 256;
+
+/// 逐体 pass（积分/惯量/清力）的并行门槛：几百个体以下，派发开销盖过收益。
+constexpr std::size_t kIntegrateParallelThreshold = 256;
+
+/// AABB 重算的并行门槛：每个体要转 8 个角点，比积分一趟贵，门槛可以低一些。
+constexpr int kBroadPhaseBoundsParallelThreshold = 128;
+
+/// 支持 ±100 万块：每轴 21 位，三轴拼进一个 u64 当分块键。
+constexpr std::int64_t kChunkAxisBias = 1 << 20;
+constexpr std::uint64_t kChunkAxisMask = 0x1FFFFF;
+
+std::uint64_t packChunk(std::int32_t x, std::int32_t y, std::int32_t z)
+{
+    const std::uint64_t ux = static_cast<std::uint64_t>(static_cast<std::int64_t>(x) + kChunkAxisBias) & kChunkAxisMask;
+    const std::uint64_t uy = static_cast<std::uint64_t>(static_cast<std::int64_t>(y) + kChunkAxisBias) & kChunkAxisMask;
+    const std::uint64_t uz = static_cast<std::uint64_t>(static_cast<std::int64_t>(z) + kChunkAxisBias) & kChunkAxisMask;
+    return (ux << 42) | (uy << 21) | uz;
+}
+
+std::int32_t chunkAxis(Scalar value, Scalar chunkSize)
+{
+    return static_cast<std::int32_t>(std::floor(value / chunkSize));
+}
+
+bool sameTransform(const Transform3& lhs, const Transform3& rhs)
+{
+    return std::memcmp(&lhs, &rhs, sizeof(Transform3)) == 0;
+}
+
+} // namespace
 
 Scene3::Scene3()
 {
@@ -26,8 +66,15 @@ BodyHandle Scene3::createBody(const BodyDef3& def)
     {
         m_shapes.resize(static_cast<std::size_t>(handle.index) + 1);
     }
-    m_shapes[handle.index].active = false;
-    m_shapes[handle.index].generation = handle.generation;
+    ShapeSlot& slot = m_shapes[handle.index];
+    slot.active = false;
+    slot.generation = handle.generation;
+    // 槽位是回收复用的：上一个住户可能正被流式剔除，那几个标志必须归零，
+    // 否则新体一出生就"挂着别人的剔除状态"，既不进活动集也不进宽相。
+    slot.proxyRegistered = false;
+    slot.streamedOut = false;
+    slot.chunkKey = 0;
+    markTickDirty();
     return handle;
 }
 
@@ -39,10 +86,13 @@ void Scene3::destroyBody(BodyHandle handle)
     if (handle.index < m_shapes.size())
     {
         m_shapes[handle.index].active = false;
+        m_shapes[handle.index].proxyRegistered = false;
+        unregisterChunk(handle.index);
     }
     m_broadphase.remove(ColliderId{handle.index, handle.generation});
 
     m_world.destroyBody(handle);
+    markTickDirty();
 }
 
 void Scene3::setShape(BodyHandle handle, const Shape3& shape)
@@ -51,8 +101,19 @@ void Scene3::setShape(BodyHandle handle, const Shape3& shape)
     {
         m_shapes.resize(static_cast<std::size_t>(handle.index) + 1);
     }
-    m_shapes[handle.index].shape = shape;
-    m_shapes[handle.index].active = true;
+    ShapeSlot& slot = m_shapes[handle.index];
+    slot.shape = shape;
+    slot.active = true;
+    slot.proxyRegistered = false;
+    slot.streamedOut = false;
+
+    // 静态几何按世界坐标入块；动态体不进块表（它自己会跑）
+    const Body3* body = m_world.getBody(handle);
+    if (body != nullptr && body->type == BodyType::Static)
+    {
+        registerChunk(handle.index, body->transform.position + m_world.origin);
+    }
+    markTickDirty();
 }
 
 void Scene3::removeShape(BodyHandle handle)
@@ -60,8 +121,11 @@ void Scene3::removeShape(BodyHandle handle)
     if (handle.index < m_shapes.size())
     {
         m_shapes[handle.index].active = false;
+        m_shapes[handle.index].proxyRegistered = false;
+        unregisterChunk(handle.index);
     }
     m_broadphase.remove(ColliderId{handle.index, handle.generation});
+    markTickDirty();
 }
 
 const Shape3* Scene3::getShape(BodyHandle handle) const
@@ -136,25 +200,140 @@ void Scene3::rebuildJointFilter()
     });
 }
 
+void Scene3::updateBroadphaseBounds()
+{
+    // 两趟：一趟并行算 AABB（纯只读刚体、纯写自己的槽），一趟串行入树。
+    // 树插入要摘叶重插、会改整棵树的分支，本来就不能拆；把能拆的那一半拆出去，
+    // 串行段就只剩"按活动集顺序调 setAabb"。两趟都按 m_tickBodies 顺序，结果逐位相同。
+    const int count = static_cast<int>(m_tickBodies.size());
+    m_aabbScratch.resize(static_cast<std::size_t>(count));
+    m_aabbDirty.assign(static_cast<std::size_t>(count), 0);
+    if (count == 0)
+    {
+        return;
+    }
+
+    auto computeRange = [this](int begin, int end) {
+        for (int i = begin; i < end; ++i)
+        {
+            Body3& body = *m_tickBodies[static_cast<std::size_t>(i)];
+            if (body.id >= m_shapes.size())
+            {
+                continue;
+            }
+            const ShapeSlot& slot = m_shapes[body.id];
+            if (!slot.active || slot.streamedOut)
+            {
+                continue;
+            }
+            // 静态几何只要姿态没变就一个字都不用重算：这一步把每帧 O(静态体数) 的
+            // 树更新降成一次结构比较，是"静态内容远多于动态内容"的大世界能跑的前提。
+            if (body.type == BodyType::Static && slot.proxyRegistered && sameTransform(slot.tracked, body.transform))
+            {
+                continue;
+            }
+            // 宽相 AABB 按碰撞 margin 外扩：正好贴合的堆叠不能因为浮点噪声丢配对数
+            Aabb3 aabb = computeAabb(slot.shape, body.transform);
+            aabb.expand(kCollisionMargin);
+            m_aabbScratch[static_cast<std::size_t>(i)] = aabb;
+            m_aabbDirty[static_cast<std::size_t>(i)] = 1;
+        }
+    };
+
+    ThreadPool& pool = m_solver.pool();
+    if (pool.threadCount() > 1 && count >= kBroadPhaseBoundsParallelThreshold)
+    {
+        pool.parallelFor(count, computeRange);
+    }
+    else
+    {
+        computeRange(0, count);
+    }
+
+    for (int i = 0; i < count; ++i)
+    {
+        if (m_aabbDirty[static_cast<std::size_t>(i)] == 0)
+        {
+            continue;
+        }
+        Body3& body = *m_tickBodies[static_cast<std::size_t>(i)];
+        ShapeSlot& slot = m_shapes[body.id];
+        m_broadphase.setAabb(ColliderId{body.id, slot.generation}, m_aabbScratch[static_cast<std::size_t>(i)]);
+        slot.proxyRegistered = true;
+        slot.tracked = body.transform;
+    }
+}
+
 void Scene3::updateCollision()
 {
-    m_world.forEachBody([&](Body3& body) {
-        if (body.id >= m_shapes.size() || !m_shapes[body.id].active)
-        {
-            return;
-        }
-        // 宽相 AABB 按碰撞 margin 外扩：正好贴合的堆叠不能因为浮点噪声丢配对数
-        Aabb3 aabb = computeAabb(m_shapes[body.id].shape, body.transform);
-        aabb.expand(kCollisionMargin);
-        m_broadphase.setAabb(ColliderId{body.id, m_shapes[body.id].generation}, aabb);
-    });
+    updateBroadphaseBounds();
 
-    m_broadphase.computePairs(m_pairs);
-    m_lastPairCount = static_cast<int>(m_pairs.size());
-
-    m_manifolds.clear();
-    for (const auto& pair : m_pairs)
+    // 宽相配对：树只读，活代理表可以切段并行查询。各段写各自的缓冲，
+    // 最后按段序归并再整体排一次——顺序与串行的"整表扫完再排"逐位相同。
+    ThreadPool& pairPool = m_solver.pool();
+    const int liveProxies = m_broadphase.liveProxyCount();
+    m_broadphase.beginPairs();
+    if (pairPool.threadCount() > 1 && liveProxies >= kBroadPhaseParallelThreshold)
     {
+        const int slices = std::min(liveProxies, pairPool.threadCount() * 4);
+        m_pairBuffers.resize(static_cast<std::size_t>(slices));
+        for (std::vector<std::pair<ColliderId, ColliderId>>& buffer : m_pairBuffers)
+        {
+            buffer.clear();
+        }
+        pairPool.parallelFor(slices, [&](int begin, int end) {
+            for (int slice = begin; slice < end; ++slice)
+            {
+                const int from = liveProxies * slice / slices;
+                const int to = liveProxies * (slice + 1) / slices;
+                m_broadphase.queryPairRange(from, to, m_pairBuffers[static_cast<std::size_t>(slice)]);
+            }
+        });
+        m_pairs.clear();
+        for (const std::vector<std::pair<ColliderId, ColliderId>>& buffer : m_pairBuffers)
+        {
+            m_pairs.insert(m_pairs.end(), buffer.begin(), buffer.end());
+        }
+    }
+    else
+    {
+        m_pairs.clear();
+        m_broadphase.queryPairRange(0, liveProxies, m_pairs);
+    }
+    BroadPhase3::sortPairs(m_pairs);
+    m_broadphase.endPairs(m_pairs);
+    m_lastPairCount = static_cast<int>(m_pairs.size());
+    m_manifolds.clear();
+    const int pairCount = static_cast<int>(m_pairs.size());
+    m_narrowResults.resize(m_pairs.size());
+    m_narrowValid.assign(m_pairs.size(), 0);
+
+    // 窄相每对之间完全独立：只读位姿和形状、只写自己那一个槽位，
+    // 所以可以按 pair 下标切段并行，最后按 pair 顺序收拢——流形顺序不变。
+    ThreadPool& pool = m_solver.pool();
+    if (pool.threadCount() > 1 && pairCount >= kNarrowPhaseParallelThreshold)
+    {
+        pool.parallelFor(pairCount, [this](int begin, int end) { collideRange(begin, end); });
+    }
+    else
+    {
+        collideRange(0, pairCount);
+    }
+
+    for (int i = 0; i < pairCount; ++i)
+    {
+        if (m_narrowValid[static_cast<std::size_t>(i)] != 0)
+        {
+            m_manifolds.push_back(m_narrowResults[static_cast<std::size_t>(i)]);
+        }
+    }
+}
+
+void Scene3::collideRange(int begin, int end)
+{
+    for (int index = begin; index < end; ++index)
+    {
+        const auto& pair = m_pairs[static_cast<std::size_t>(index)];
         const Body3* bodyA = m_world.getBody(BodyHandle{pair.first.index, pair.first.generation});
         const Body3* bodyB = m_world.getBody(BodyHandle{pair.second.index, pair.second.generation});
         if (bodyA == nullptr || bodyB == nullptr)
@@ -180,8 +359,14 @@ void Scene3::updateCollision()
         manifold.b = pair.second;
 
         // 预热：上一帧同一对、同一 feature 的冲量搬过来。没有缓存就是冷启动。
-        const auto cached = m_previousManifolds.find(manifold.key());
-        if (cached != m_previousManifolds.end())
+        // 缓存是只读的有序数组，多线程同时二分查找同一份数据是安全的。
+        const std::uint64_t key = manifold.key();
+        const auto cached = std::lower_bound(
+            m_previousManifolds.begin(), m_previousManifolds.end(), key,
+            [](const std::pair<std::uint64_t, Manifold3>& entry, std::uint64_t wanted) {
+                return entry.first < wanted;
+            });
+        if (cached != m_previousManifolds.end() && cached->first == key)
         {
             const Manifold3& previous = cached->second;
             for (int i = 0; i < manifold.pointCount; ++i)
@@ -200,7 +385,8 @@ void Scene3::updateCollision()
             }
         }
 
-        m_manifolds.push_back(manifold);
+        m_narrowResults[static_cast<std::size_t>(index)] = manifold;
+        m_narrowValid[static_cast<std::size_t>(index)] = 1;
     }
 }
 
@@ -274,10 +460,12 @@ void Scene3::updateSleep(Scalar h)
     std::vector<Body3*> awakeBodies;
     std::vector<std::uint32_t> indices;
 
-    m_world.forEachBody([&](Body3& body) {
+    for (Body3* bodyPtr : m_tickBodies)
+    {
+        Body3& body = *bodyPtr;
         if (!body.isDynamic() || !body.awake)
         {
-            return;
+            continue;
         }
         const Scalar linearSpeed = length(body.linearVelocity);
         const Scalar angularSpeed = length(body.angularVelocity.value);
@@ -291,7 +479,7 @@ void Scene3::updateSleep(Scalar h)
         }
         awakeBodies.push_back(&body);
         indices.push_back(body.id);
-    });
+    }
 
     if (awakeBodies.empty())
     {
@@ -364,19 +552,22 @@ int Scene3::computeCcdSubSteps(Scalar h) const
     }
 
     Scalar required = Scalar(1);
-    m_world.forEachBody([&](const Body3& body) {
+    // 只扫活动集：CCD 估算本来也只看动态体，被流式剔除的静态几何一张门票都不该付。
+    for (const Body3* bodyPtr : m_tickBodies)
+    {
+        const Body3& body = *bodyPtr;
         if (!body.isDynamic() || !body.awake)
         {
-            return;
+            continue;
         }
         if (body.id >= m_shapes.size() || !m_shapes[body.id].active)
         {
-            return;
+            continue;
         }
         const Scalar extent = Scalar(2) * m_shapes[body.id].shape.minHalfExtent();
         if (extent <= kEpsilon)
         {
-            return;
+            continue;
         }
         const Scalar displacement = length(body.linearVelocity) * h;
         const Scalar allowed = ccdConfig.sizeRatio * extent;
@@ -384,7 +575,7 @@ int Scene3::computeCcdSubSteps(Scalar h) const
         {
             required = std::max(required, displacement / allowed);
         }
-    });
+    }
 
     const int steps = static_cast<int>(std::ceil(required));
     return std::min(std::max(steps, 1), ccdConfig.maxSubSteps);
@@ -392,6 +583,11 @@ int Scene3::computeCcdSubSteps(Scalar h) const
 
 void Scene3::subStep(Scalar h)
 {
+    // CCD 估算也要走活动集，所以活动集要在它之前备好（平常这里只是判一个标志）。
+    if (m_tickDirty)
+    {
+        rebuildTickSet();
+    }
     const int ccdSteps = computeCcdSubSteps(h);
     lastCcdSubSteps = ccdSteps;
 
@@ -410,6 +606,35 @@ void Scene3::subStep(Scalar h)
 
 void Scene3::innerStep(Scalar h)
 {
+    // 0. 大世界维护：先把焦点体的局部坐标收回来，再决定哪些静态块参与这一步
+    if (enableAutoRebase && rebaseFocusBody.isValid())
+    {
+        const Body3* focus = m_world.getBody(rebaseFocusBody);
+        if (focus != nullptr)
+        {
+            Scalar distance = Scalar(0);
+            for (int i = 0; i < 3; ++i)
+            {
+                distance = std::max(distance, std::fabs(focus->transform.position[i]));
+            }
+            if (distance > rebaseThreshold)
+            {
+                rebaseToFocus(worldPosition(rebaseFocusBody));
+            }
+        }
+    }
+    if (m_activeChunkRadius > 0 && m_streamFocusBody.isValid())
+    {
+        setStreamCenter(worldPosition(m_streamFocusBody));
+    }
+    // 活动集只在体表变化（建/删体、换形状、块进出窗口）时重建，所以这一步平时是空转。
+    // 大世界里"剔除"如果不落到活动集上，积分/清力/AABB/休眠这几趟照样按全槽位扫，
+    // 剔除就只省了宽相那一份开销——这正是 grid=120 时残余 3 ms 的来源。
+    if (m_tickDirty)
+    {
+        rebuildTickSet();
+    }
+
     // 1. 用上一步的位姿做检测
     updateCollision();
 
@@ -420,41 +645,76 @@ void Scene3::innerStep(Scalar h)
     }
 
     // 3. 重力与阻尼
-    m_world.forEachBody([&](Body3& body) { integrateVelocities(body, m_world.gravity, h); });
+    forEachTickBody([&](Body3& body) { integrateVelocities(body, m_world.gravity, h); },
+                    kIntegrateParallelThreshold);
 
-    // 4. 建约束（含冲量预热）
-    m_solver.prepare(m_world, m_manifolds, solverConfig);
-    m_jointSolver.prepare(m_jointSet, m_world, h);
-
-    // 5. 接触与关节交替迭代。深栈的岛会多拿几轮接触迭代（成本只在深岛），
-    //    关节仍然按配置轮数走，所以浅岛场景的总轮数与配置完全一致。
-    const int velocityIterations = std::max(solverConfig.velocityIterations, 0);
-    const int velocityPasses = m_solver.velocityPassCount(velocityIterations);
-    for (int pass = 0; pass < velocityPasses; ++pass)
-    {
-        m_solver.solveVelocitiesOnce();
-        if (pass < velocityIterations)
+    // 4. 建约束（含冲量预热）。关节连接先交给接触求解器：
+    //    接触只看得见接触，不告诉它关节还连着谁的话，"只靠关节挂在空中的体"
+    //    （摆、布娃娃）根本不会有岛，也就无从调度。
+    m_islandLinks.clear();
+    m_jointSet.forEach([this](Joint3& joint) {
+        Body3* bodyA = m_world.getBody(joint.bodyA);
+        Body3* bodyB = m_world.getBody(joint.bodyB);
+        if (bodyA != nullptr && bodyB != nullptr)
         {
-            m_jointSolver.solveVelocitiesOnce();
+            m_islandLinks.emplace_back(bodyA, bodyB);
         }
+    });
+    m_solver.setIslandLinks(m_islandLinks);
+    m_solver.prepare(m_world, m_manifolds, solverConfig);
+    m_jointSolver.prepare(m_jointSet, m_world, h, &m_solver.bodyIsland());
+
+    // 5. 一个岛就是一个并行单元：岛内按预算逐轮交替解接触与关节，跑完自己的
+    //    全部轮次才同步。岛之间没有共享动态体，所以每岛内部的解算顺序与
+    //    "逐 pass 交替"的全局版本逐字相同，结果与线程数无关。
+    //    深栈的岛多拿几轮接触迭代，关节仍按配置轮数走。
+    const int velocityIterations = std::max(solverConfig.velocityIterations, 0);
+    const int islandCount = m_solver.islandCount();
+    m_islandExtraWork.assign(static_cast<std::size_t>(islandCount > 0 ? islandCount : 0), 0);
+    for (int island = 0; island < islandCount; ++island)
+    {
+        m_islandExtraWork[static_cast<std::size_t>(island)] = m_jointSolver.islandRows(island);
     }
+    m_solver.parallelForIslands(m_islandExtraWork, [&](int begin, int end) {
+        for (int island = begin; island < end; ++island)
+        {
+            const int budget = m_solver.islandBudget(island);
+            for (int pass = 0; pass < budget; ++pass)
+            {
+                m_solver.solveIslandVelocities(island, pass);
+                if (pass < velocityIterations)
+                {
+                    m_jointSolver.solveIslandVelocities(island);
+                }
+            }
+        }
+    });
     m_solver.writeBackImpulses();
     m_jointSolver.writeBackImpulses();
 
     // 6. 用求解后的速度推进位姿
-    m_world.forEachBody([&](Body3& body) { integrateTransform(body, h); });
+    forEachTickBody([&](Body3& body) { integrateTransform(body, h); }, kIntegrateParallelThreshold);
 
-    // 7. 位置修正：直接改位姿，不动速度
+    // 7. 位置修正：直接改位姿，不动速度。和第 5 步同理按岛推进到收敛，
+    //    用速度推进位姿是全局操作，必须夹在两次派发中间，所以这里省不掉一次同步。
     const int positionIterations = std::max(solverConfig.positionIterations, 0);
-    for (int iteration = 0; iteration < positionIterations; ++iteration)
+    if (positionIterations > 0)
     {
-        m_solver.solvePositionsOnce(solverConfig);
-        m_jointSolver.solvePositionsOnce(jointConfig);
+        m_solver.parallelForIslands(m_islandExtraWork, [&](int begin, int end) {
+            for (int island = begin; island < end; ++island)
+            {
+                for (int iteration = 0; iteration < positionIterations; ++iteration)
+                {
+                    m_solver.solveIslandPositions(island);
+                    m_jointSolver.solveIslandPositions(island, jointConfig);
+                }
+            }
+        });
     }
     m_solver.reportIterationCounts(velocityIterations, positionIterations);
 
     // 位置修正改过姿态，世界惯量张量要重算，否则下一步的有效质量是错的
-    m_world.forEachBody([&](Body3& body) { updateWorldInertia(body); });
+    forEachTickBody([&](Body3& body) { updateWorldInertia(body); }, kIntegrateParallelThreshold);
 
     // 8. 整岛休眠
     if (enableSleeping)
@@ -462,15 +722,21 @@ void Scene3::innerStep(Scalar h)
         updateSleep(h);
     }
 
-    m_world.clearForces();
+    forEachTickBody([&](Body3& body) { clearAccumulators(body); }, kIntegrateParallelThreshold);
     simulationTime += h;
 
-    // 9. 缓存本帧流形，作为下一帧的预热来源
+    // 9. 缓存本帧流形，作为下一帧的预热来源。
+    // 写成有序数组：容量复用、零逐节点分配，查询侧是连续内存二分。
     m_previousManifolds.clear();
+    m_previousManifolds.reserve(m_manifolds.size());
     for (const Manifold3& manifold : m_manifolds)
     {
-        m_previousManifolds[manifold.key()] = manifold;
+        m_previousManifolds.emplace_back(manifold.key(), manifold);
     }
+    std::sort(m_previousManifolds.begin(), m_previousManifolds.end(),
+              [](const std::pair<std::uint64_t, Manifold3>& lhs, const std::pair<std::uint64_t, Manifold3>& rhs) {
+                  return lhs.first < rhs.first;
+              });
 }
 
 void Scene3::step(Scalar realTimeStep)
@@ -540,6 +806,297 @@ int Scene3::contactPointCount() const
         count += manifold.pointCount;
     }
     return count;
+}
+
+// ---------------------------------------------------------------- 大世界
+
+Vec3 Scene3::worldPosition(BodyHandle handle) const
+{
+    const Body3* body = m_world.getBody(handle);
+    if (body == nullptr)
+    {
+        return m_world.origin;
+    }
+    return body->transform.position + m_world.origin;
+}
+
+void Scene3::setWorldPosition(BodyHandle handle, const Vec3& worldPoint)
+{
+    Body3* body = m_world.getBody(handle);
+    if (body == nullptr)
+    {
+        return;
+    }
+    body->transform.position = worldPoint - m_world.origin;
+}
+
+void Scene3::shiftOrigin(const Vec3& shift)
+{
+    bool nonzero = false;
+    for (int i = 0; i < 3; ++i)
+    {
+        nonzero = nonzero || shift[i] != Scalar(0);
+    }
+    if (!nonzero)
+    {
+        return;
+    }
+
+    m_world.forEachBody([&](Body3& body) { body.transform.position -= shift; });
+    m_world.origin += shift;
+
+    // 所有代理的 AABB 都过期了：整棵树清掉，让下一步按新局部坐标重建。
+    // 重定是"跨越一整块才发生一次"的事，这个 O(世界规模) 的成本完全可以接受，
+    // 也省掉了逐代理算差值再搬树的麻烦。
+    m_broadphase.clear();
+    for (ShapeSlot& slot : m_shapes)
+    {
+        slot.proxyRegistered = false;
+    }
+    // 块号按世界坐标算，重定不改变静态体的块归属，块表不用动。
+}
+
+void Scene3::rebaseToFocus(const Vec3& worldPoint)
+{
+    const Vec3 local = worldPoint - m_world.origin;
+    Vec3 snap;
+    for (int i = 0; i < 3; ++i)
+    {
+        snap[i] = Scalar(std::round(local[i] / m_chunkSize)) * m_chunkSize;
+    }
+    shiftOrigin(snap);
+}
+
+void Scene3::setChunkSize(Scalar size)
+{
+    if (size <= Scalar(0))
+    {
+        return;
+    }
+    m_chunkSize = size;
+    m_activeChunks.clear();
+    m_streamChunkValid = false;
+
+    // 重建块表：块表按世界坐标分桶，边长变了就全体重排一次
+    m_staticChunks.clear();
+    for (std::size_t slotIndex = 0; slotIndex < m_shapes.size(); ++slotIndex)
+    {
+        const ShapeSlot& slot = m_shapes[slotIndex];
+        if (!slot.active)
+        {
+            continue;
+        }
+        const BodyHandle handle{static_cast<std::uint32_t>(slotIndex), slot.generation};
+        const Body3* body = m_world.getBody(handle);
+        if (body == nullptr || body->type != BodyType::Static)
+        {
+            continue;
+        }
+        m_shapes[slotIndex].chunkKey = 0;
+        registerChunk(static_cast<std::uint32_t>(slotIndex), body->transform.position + m_world.origin);
+    }
+    refreshStreaming();
+}
+
+void Scene3::registerChunk(std::uint32_t slotIndex, const Vec3& worldPoint)
+{
+    if (slotIndex >= m_shapes.size())
+    {
+        return;
+    }
+    const std::int32_t cx = chunkAxis(worldPoint[0], m_chunkSize);
+    const std::int32_t cy = chunkAxis(worldPoint[1], m_chunkSize);
+    const std::int32_t cz = chunkAxis(worldPoint[2], m_chunkSize);
+    const std::uint64_t key = packChunk(cx, cy, cz);
+
+    // 换块了先把旧桶里的条目摘掉
+    if (m_shapes[slotIndex].chunkKey != 0 && m_shapes[slotIndex].chunkKey != key)
+    {
+        unregisterChunk(slotIndex);
+    }
+
+    m_shapes[slotIndex].chunkKey = key;
+    std::vector<std::uint32_t>& bucket = m_staticChunks[key];
+    if (std::find(bucket.begin(), bucket.end(), slotIndex) == bucket.end())
+    {
+        bucket.push_back(slotIndex);
+    }
+
+    // 半径 0 表示全激活，不做剔除；否则这块不在窗口里就直接不进宽相
+    if (!chunkWithinWindow(key))
+    {
+        disableStaticProxy(slotIndex);
+    }
+}
+
+void Scene3::unregisterChunk(std::uint32_t slotIndex)
+{
+    if (slotIndex >= m_shapes.size())
+    {
+        return;
+    }
+    const std::uint64_t key = m_shapes[slotIndex].chunkKey;
+    if (key == 0)
+    {
+        return;
+    }
+    m_shapes[slotIndex].chunkKey = 0;
+    const auto found = m_staticChunks.find(key);
+    if (found == m_staticChunks.end())
+    {
+        return;
+    }
+    std::vector<std::uint32_t>& bucket = found->second;
+    bucket.erase(std::remove(bucket.begin(), bucket.end(), slotIndex), bucket.end());
+    if (bucket.empty())
+    {
+        m_staticChunks.erase(found);
+    }
+}
+
+void Scene3::enableStaticProxy(std::uint32_t slotIndex)
+{
+    if (slotIndex >= m_shapes.size())
+    {
+        return;
+    }
+    ShapeSlot& slot = m_shapes[slotIndex];
+    if (!slot.active)
+    {
+        return;
+    }
+    const BodyHandle handle{slotIndex, slot.generation};
+    const Body3* body = m_world.getBody(handle);
+    if (body == nullptr)
+    {
+        return;
+    }
+
+    Aabb3 aabb = computeAabb(slot.shape, body->transform);
+    aabb.expand(kCollisionMargin);
+    m_broadphase.setAabb(ColliderId{slotIndex, slot.generation}, aabb);
+    slot.proxyRegistered = true;
+    slot.tracked = body->transform;
+    slot.streamedOut = false;
+}
+
+void Scene3::disableStaticProxy(std::uint32_t slotIndex)
+{
+    if (slotIndex >= m_shapes.size())
+    {
+        return;
+    }
+    ShapeSlot& slot = m_shapes[slotIndex];
+    m_broadphase.remove(ColliderId{slotIndex, slot.generation});
+    slot.proxyRegistered = false;
+    slot.streamedOut = true;
+}
+
+void Scene3::setStreamCenter(const Vec3& worldPoint)
+{
+    const std::int32_t cx = chunkAxis(worldPoint[0], m_chunkSize);
+    const std::int32_t cy = chunkAxis(worldPoint[1], m_chunkSize);
+    const std::int32_t cz = chunkAxis(worldPoint[2], m_chunkSize);
+    if (m_streamChunkValid && cx == m_lastStreamChunk[0] && cy == m_lastStreamChunk[1] && cz == m_lastStreamChunk[2])
+    {
+        return; // 还在同一块里，激活集不可能变
+    }
+    m_lastStreamChunk[0] = cx;
+    m_lastStreamChunk[1] = cy;
+    m_lastStreamChunk[2] = cz;
+    m_streamChunkValid = true;
+    refreshStreaming();
+}
+
+void Scene3::setActiveChunkRadius(int radius)
+{
+    m_activeChunkRadius = radius > 0 ? radius : 0;
+    refreshStreaming();
+}
+
+bool Scene3::chunkWithinWindow(std::uint64_t key) const
+{
+    if (m_activeChunkRadius <= 0 || !m_streamChunkValid)
+    {
+        return true; // 全激活
+    }
+    const std::int32_t cx = static_cast<std::int32_t>(((key >> 42) & kChunkAxisMask)) - static_cast<std::int32_t>(kChunkAxisBias);
+    const std::int32_t cy = static_cast<std::int32_t>(((key >> 21) & kChunkAxisMask)) - static_cast<std::int32_t>(kChunkAxisBias);
+    const std::int32_t cz = static_cast<std::int32_t>((key & kChunkAxisMask)) - static_cast<std::int32_t>(kChunkAxisBias);
+    const int radius = m_activeChunkRadius;
+    const auto near = [radius](std::int32_t value, std::int32_t center) {
+        const int delta = value - center;
+        return delta >= -radius && delta <= radius;
+    };
+    return near(cx, m_lastStreamChunk[0]) && near(cy, m_lastStreamChunk[1]) && near(cz, m_lastStreamChunk[2]);
+}
+
+void Scene3::rebuildTickSet()
+{
+    m_tickBodies.clear();
+    m_tickBodies.reserve(m_world.bodyCount());
+    // 顺序必须与 World::forEachBody 一致（槽位升序），这样活动集只是把
+    // "被剔除的静态几何"从遍历里拿掉，剩下的访问顺序一个字都没变。
+    m_world.forEachBody([&](Body3& body) {
+        if (body.id < m_shapes.size())
+        {
+            const ShapeSlot& slot = m_shapes[body.id];
+            if (slot.active && slot.streamedOut)
+            {
+                return;
+            }
+        }
+        m_tickBodies.push_back(&body);
+    });
+    m_tickDirty = false;
+}
+
+void Scene3::refreshStreaming()
+{
+    bool changed = false;
+    std::set<std::uint64_t> active;
+    for (const auto& entry : m_staticChunks)
+    {
+        const bool want = chunkWithinWindow(entry.first);
+        if (want)
+        {
+            active.insert(entry.first);
+        }
+        const bool have = m_activeChunks.count(entry.first) > 0;
+        if (want == have)
+        {
+            continue;
+        }
+        changed = true;
+        for (const std::uint32_t slotIndex : entry.second)
+        {
+            if (want)
+            {
+                enableStaticProxy(slotIndex);
+            }
+            else
+            {
+                disableStaticProxy(slotIndex);
+            }
+        }
+    }
+
+    m_activeChunks = std::move(active);
+    if (!changed)
+    {
+        return;
+    }
+    markTickDirty();
+
+    int count = 0;
+    for (const ShapeSlot& slot : m_shapes)
+    {
+        if (slot.streamedOut)
+        {
+            ++count;
+        }
+    }
+    m_streamedOutCount = count;
 }
 
 } // namespace cryo

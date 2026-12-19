@@ -41,6 +41,14 @@ public:
     /// 输出所有 AABB 重叠的配对（a.index < b.index，按 index 升序，顺序稳定）。
     void computePairs(std::vector<std::pair<ColliderId, ColliderId>>& pairs);
 
+    /// 并行配对要用的四个零件：串行版本就是它们的依次调用。
+    /// 树本身只读，所以活代理表可以切段并行查询，各段写各自的缓冲区。
+    void beginPairs();
+    int liveProxyCount() const { return static_cast<int>(m_liveIndices.size()); }
+    void queryPairRange(int begin, int end, std::vector<std::pair<ColliderId, ColliderId>>& pairs);
+    static void sortPairs(std::vector<std::pair<ColliderId, ColliderId>>& pairs);
+    void endPairs(std::vector<std::pair<ColliderId, ColliderId>>& pairs);
+
     const Stats& stats() const { return m_stats; }
 
     /// 可选过滤器：返回 false 表示这一对不参与碰撞（关节相连的刚体走它）。
@@ -53,6 +61,9 @@ private:
         Aabb3 tight{};
         Aabb3 fat{};
         int leaf{-1};
+        /// 在 m_liveIndices 里的位置（-1 = 不在活表里）。批量剔除之后代理表会
+        /// 留下大量空位，每步都按它整表扫一遍等于白付门票钱。
+        int live{-1};
         bool active{false};
     };
 
@@ -80,7 +91,8 @@ private:
 
     std::vector<Proxy> m_proxies;
     std::vector<Node> m_nodes;
-    std::vector<int> m_leafOrder;
+    /// 活代理的稠密下标表：computePairs 只走它，不碰整张代理表。
+    std::vector<int> m_liveIndices;
     int m_root{-1};
     int m_freeList{-1};
     int m_nodeCount{0};

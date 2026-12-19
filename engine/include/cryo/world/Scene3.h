@@ -80,6 +80,52 @@ public:
     /// 最近一次宽相输出的候选配对数，性能观测用。
     int lastPairCount() const { return m_lastPairCount; }
 
+    /// 岛并行与窄相并行共用的线程数，一次性设到两边。
+    void setThreadCount(int threads)
+    {
+        m_solver.setThreadCount(threads);
+    }
+    int threadCount() const { return m_solver.threadCount(); }
+
+    // ---------------- 大世界：浮点原点重定 + 静态分块流式 ----------------
+
+    /// 世界原点。刚体位姿都是相对它的局部坐标。
+    Vec3 worldOrigin() const { return m_world.origin; }
+
+    /// 把整场景在局部坐标里平移 -shift，原点相应 +shift。
+    /// 体与体的相对位姿一点没变（物理完全不受影响），变的是每个体的局部坐标绝对值——
+    /// 这就是浮点原点重定的全部内容。
+    void shiftOrigin(const Vec3& shift);
+
+    /// 把原点吸附到 chunkSize 的整数倍，使 worldPoint 落在原点附近。
+    /// 只搬整数倍块，这个平移在 float 里是精确的，重定本身不引入新误差。
+    void rebaseToFocus(const Vec3& worldPoint);
+
+    Vec3 worldPosition(BodyHandle handle) const;
+    void setWorldPosition(BodyHandle handle, const Vec3& worldPoint);
+
+    /// 自动重定：焦点体离原点超过 rebaseThreshold 就重定一次。
+    BodyHandle rebaseFocusBody{};
+    bool enableAutoRebase{false};
+    Scalar rebaseThreshold{Scalar(512)};
+
+    /// 静态几何的分块边长（米）。改它会把已有的静态体重新分块。
+    void setChunkSize(Scalar size);
+    Scalar chunkSize() const { return m_chunkSize; }
+
+    /// 流式中心（世界坐标）。半径 0 表示全部激活，不做任何剔除。
+    void setStreamCenter(const Vec3& worldPoint);
+    void setForegroundBody(BodyHandle handle) { m_streamFocusBody = handle; }
+    void setActiveChunkRadius(int radius);
+    void refreshStreaming();
+
+    int totalChunkCount() const { return static_cast<int>(m_staticChunks.size()); }
+    int activeChunkCount() const { return static_cast<int>(m_activeChunks.size()); }
+    int streamedOutBodyCount() const { return m_streamedOutCount; }
+
+    /// 每步真正会被扫到的刚体数（流式剔除的静态几何不算）。
+    int tickBodyCount() const { return static_cast<int>(m_tickBodies.size()); }
+
     Scalar fixedTimeStep{Scalar(1.0) / Scalar(120.0)};
     int maxSubSteps{8};
     SolverConfig solverConfig;
@@ -99,12 +145,74 @@ private:
         Shape3 shape{};
         bool active{false};
         std::uint32_t generation{0};
+        /// 宽相里是否已经有一份有效的代理
+        bool proxyRegistered{false};
+        /// 被分块流式剔除（不在激活块里），宽相里没有它
+        bool streamedOut{false};
+        /// 上一次喂给宽相的姿态：静态体靠它判断"根本没动，不用再算 AABB"
+        Transform3 tracked{};
+        /// 所属静态块（0 = 还没入块）
+        std::uint64_t chunkKey{0};
     };
 
     void innerStep(Scalar h);
 
     /// 宽相 + 窄相，顺带把上一帧的冲量按 feature 匹配回来做预热。
     void updateCollision();
+
+    /// 活动集里需要动的体重算 AABB：计算并行、入树串行（树操作本身不能拆）。
+    void updateBroadphaseBounds();
+
+    /// 窄相的一小段配对 [begin, end)：只写 m_narrowResults/m_narrowValid 里自己的槽位。
+    void collideRange(int begin, int end);
+
+    /// 把一个静态体挂进它所在的分块（世界坐标决定块号，重定原点不影响块归属）。
+    void registerChunk(std::uint32_t slotIndex, const Vec3& worldPoint);
+    void unregisterChunk(std::uint32_t slotIndex);
+
+    /// 打开/关闭一个静态体的宽相代理（流式剔除就是删代理，不是删刚体）。
+    void enableStaticProxy(std::uint32_t slotIndex);
+    void disableStaticProxy(std::uint32_t slotIndex);
+
+    /// 这个块是否落在当前流式窗口里（半径 0 恒为真）。
+    bool chunkWithinWindow(std::uint64_t key) const;
+
+    /// 重建活动集：流式剔除的静态几何不进活动集，其余（含无形状的自由体）全进。
+    /// 只在"体表变了"的时候重建，不是每步重建。
+    void rebuildTickSet();
+    void markTickDirty() { m_tickDirty = true; }
+
+    /// 逐体 pass 的驱动：活动集按段切开并行，段内顺序不变。
+    /// 这些 pass 都是"只碰自己那个体"的（积分、惯量、清力），所以切法只决定
+    /// 谁算哪一段，不改变任何体的运算顺序，结果与线程数无关。
+    template <typename Fn>
+    void forEachTickBody(Fn&& fn, std::size_t parallelThreshold)
+    {
+        const std::size_t count = m_tickBodies.size();
+        ThreadPool& pool = m_solver.pool();
+        if (count < parallelThreshold || pool.threadCount() <= 1)
+        {
+            for (Body3* body : m_tickBodies)
+            {
+                fn(*body);
+            }
+            return;
+        }
+
+        const int slices = static_cast<int>(std::min<std::size_t>(count, static_cast<std::size_t>(pool.threadCount()) * 4));
+        pool.parallelFor(slices, [&](int begin, int end) {
+            for (int slice = begin; slice < end; ++slice)
+            {
+                const std::size_t from = count * static_cast<std::size_t>(slice) / static_cast<std::size_t>(slices);
+                const std::size_t to =
+                    count * static_cast<std::size_t>(slice + 1) / static_cast<std::size_t>(slices);
+                for (std::size_t i = from; i < to; ++i)
+                {
+                    fn(*m_tickBodies[i]);
+                }
+            }
+        });
+    }
 
     /// 让"被活动物体碰到/连到"的睡眠体醒过来。
     void wakeTouching();
@@ -124,18 +232,45 @@ private:
     }
 
     void rebuildJointFilter();
-
     World3 m_world;
     std::vector<ShapeSlot> m_shapes; ///< 按 body 槽位索引排布
     BroadPhase3 m_broadphase;
     std::vector<Manifold3> m_manifolds;
-    std::map<std::uint64_t, Manifold3> m_previousManifolds;
+    /// 窄相并行的工作区：按 pair 下标落结果，再按顺序收拢成 m_manifolds，顺序不变。
+    std::vector<Manifold3> m_narrowResults;
+    std::vector<unsigned char> m_narrowValid;
+    /// 上一帧的流形缓存（按配对键排序的扁平表）：预热来源。
+    /// 用有序数组而不是 map——每步要重建几千条，map 每个节点的分配就是串行尾巴。
+    std::vector<std::pair<std::uint64_t, Manifold3>> m_previousManifolds;
     std::vector<std::pair<ColliderId, ColliderId>> m_pairs;
+    /// 并行宽相的分段缓冲：每段写自己的，最后按段序归并再排一次
+    std::vector<std::vector<std::pair<ColliderId, ColliderId>>> m_pairBuffers;
+    /// AABB 并行计算的结果槽：与 m_tickBodies 同下标，标记位表示这一格要不要入树。
+    std::vector<Aabb3> m_aabbScratch;
+    std::vector<unsigned char> m_aabbDirty;
     ContactSolver3 m_solver;
     JointSet3 m_jointSet;
     JointSolver3 m_jointSolver;
     std::set<std::uint64_t> m_jointFilterPairs;
     std::vector<int> m_islandParent;
+    /// 关节连接表（每步重建）：交给接触求解器，让只靠关节相连的体也有岛
+    std::vector<std::pair<Body3*, Body3*>> m_islandLinks;
+    /// 每个岛上的关节行数，并行切段的权重
+    std::vector<long long> m_islandExtraWork;
+    /// 静态分块：块号 → 槽位列表。runtime 按块开关宽相代理。
+    std::map<std::uint64_t, std::vector<std::uint32_t>> m_staticChunks;
+    std::set<std::uint64_t> m_activeChunks;
+    /// 上一帧的流式中心块号：中心没换块就一跳都不用刷新
+    std::int32_t m_lastStreamChunk[3]{0, 0, 0};
+    bool m_streamChunkValid{false};
+    Scalar m_chunkSize{Scalar(64)};
+    int m_activeChunkRadius{0};
+    int m_streamedOutCount{0};
+    BodyHandle m_streamFocusBody{};
+    /// 活动集：每步子步流水线要扫的刚体，按槽位升序（顺序与 World::forEachBody 一致）。
+    /// 这是"剔除之后还要为每个体付门票"的那个门票的收银台——不走这里就等于没剔除。
+    std::vector<Body3*> m_tickBodies;
+    bool m_tickDirty{true};
     std::vector<std::uint32_t> m_awakeIndices;
     int m_lastPairCount{0};
 };

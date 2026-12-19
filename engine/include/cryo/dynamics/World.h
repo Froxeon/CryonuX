@@ -194,6 +194,11 @@ public:
 
     Vec<N, T> gravity;
 
+    /// 世界原点：刚体位姿都是相对它的局部坐标，world = local + origin。
+    /// 大世界里让局部坐标始终待在原点附近，float 才有毫米级精度
+    /// （1e6 m 处一个 ULP 已经是 6 cm，接触判定会直接崩掉）。
+    Vec<N, T> origin{};
+
     /// 默认 120 Hz：既够稳定，又不会让子步数膨胀得离谱。
     T fixedTimeStep{T(1.0) / T(120.0)};
     int maxSubSteps{8};

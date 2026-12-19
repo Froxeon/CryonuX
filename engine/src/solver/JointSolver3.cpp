@@ -61,12 +61,14 @@ void JointSolver3::applyPositionImpulse(Constraint& constraint, const Vec3& dire
 void JointSolver3::clear()
 {
     m_constraints.clear();
+    m_islandOffsets.clear();
     m_stats = Stats{};
 }
 
-void JointSolver3::prepare(JointSet3& joints, World3& world, Scalar /*h*/)
+void JointSolver3::prepare(JointSet3& joints, World3& world, Scalar /*h*/, const std::vector<int>* bodyIsland)
 {
     m_constraints.clear();
+    m_islandOffsets.clear();
     m_stats = Stats{};
 
     joints.forEach([&](Joint3& joint) {
@@ -88,10 +90,28 @@ void JointSolver3::prepare(JointSet3& joints, World3& world, Scalar /*h*/)
             return;
         }
 
+        // 岛归属：两端一定被并进同一个岛，静态那端没有岛号，所以取另一端的。
+        // 拿不到岛号的关节直接跳过并计数——它没法被安全地并行调度。
+        int island = -1;
+        if (bodyIsland != nullptr)
+        {
+            const std::size_t indexA = static_cast<std::size_t>(bodyA->id);
+            const std::size_t indexB = static_cast<std::size_t>(bodyB->id);
+            const int islandA = indexA < bodyIsland->size() ? (*bodyIsland)[indexA] : -1;
+            const int islandB = indexB < bodyIsland->size() ? (*bodyIsland)[indexB] : -1;
+            island = islandA >= 0 ? islandA : islandB;
+            if (island < 0)
+            {
+                m_stats.unassignedJoints += 1;
+                return;
+            }
+        }
+
         Constraint constraint;
         constraint.joint = &joint;
         constraint.bodyA = bodyA;
         constraint.bodyB = bodyB;
+        constraint.island = island;
         constraint.invMassA = dynamicA ? bodyA->invMass() : Scalar(0);
         constraint.invMassB = dynamicB ? bodyB->invMass() : Scalar(0);
         constraint.rA = anchorOffset(*bodyA, joint.localAnchorA);
@@ -135,6 +155,30 @@ void JointSolver3::prepare(JointSet3& joints, World3& world, Scalar /*h*/)
         m_constraints.push_back(constraint);
     });
 
+    // 按岛重排：同一岛上关节数不变、相对顺序仍是原来的插入顺序（stable_sort），
+    // 跨岛的先后本来就互不影响，所以数值结果和原来的全局串行逐位相同。
+    if (bodyIsland != nullptr)
+    {
+        std::stable_sort(m_constraints.begin(), m_constraints.end(),
+                         [](const Constraint& lhs, const Constraint& rhs) { return lhs.island < rhs.island; });
+
+        int islandCount = 0;
+        for (const Constraint& constraint : m_constraints)
+        {
+            islandCount = std::max(islandCount, constraint.island + 1);
+        }
+        m_islandOffsets.assign(static_cast<std::size_t>(islandCount) + 1, 0);
+        for (const Constraint& constraint : m_constraints)
+        {
+            m_islandOffsets[static_cast<std::size_t>(constraint.island) + 1] += 1;
+        }
+        for (int island = 0; island < islandCount; ++island)
+        {
+            m_islandOffsets[static_cast<std::size_t>(island) + 1] += m_islandOffsets[static_cast<std::size_t>(island)];
+        }
+        m_stats.islands = islandCount;
+    }
+
     // 预热：把上一帧的累积冲量先施加一遍
     for (Constraint& constraint : m_constraints)
     {
@@ -148,23 +192,70 @@ void JointSolver3::prepare(JointSet3& joints, World3& world, Scalar /*h*/)
     }
 }
 
+int JointSolver3::islandRows(int island) const
+{
+    if (island < 0 || static_cast<std::size_t>(island) + 1 >= m_islandOffsets.size())
+    {
+        return 0;
+    }
+    int rows = 0;
+    for (int i = m_islandOffsets[static_cast<std::size_t>(island)];
+         i < m_islandOffsets[static_cast<std::size_t>(island) + 1];
+         ++i)
+    {
+        rows += m_constraints[static_cast<std::size_t>(i)].rowCount;
+    }
+    return rows;
+}
+
+void JointSolver3::solveIslandVelocities(int island)
+{
+    if (island < 0 || static_cast<std::size_t>(island) + 1 >= m_islandOffsets.size())
+    {
+        return;
+    }
+    for (int i = m_islandOffsets[static_cast<std::size_t>(island)];
+         i < m_islandOffsets[static_cast<std::size_t>(island) + 1];
+         ++i)
+    {
+        solveConstraintVelocities(m_constraints[static_cast<std::size_t>(i)]);
+    }
+}
+
+void JointSolver3::solveIslandPositions(int island, const JointConfig& config)
+{
+    if (island < 0 || static_cast<std::size_t>(island) + 1 >= m_islandOffsets.size())
+    {
+        return;
+    }
+    for (int i = m_islandOffsets[static_cast<std::size_t>(island)];
+         i < m_islandOffsets[static_cast<std::size_t>(island) + 1];
+         ++i)
+    {
+        solveConstraintPositions(m_constraints[static_cast<std::size_t>(i)], config);
+    }
+}
+
+void JointSolver3::solveConstraintVelocities(Constraint& constraint)
+{
+    for (int i = 0; i < constraint.rowCount; ++i)
+    {
+        Row& row = constraint.rows[i];
+        const Vec3 velocityA = constraint.bodyA->linearVelocity + constraint.bodyA->angularVelocity.cross(constraint.rA);
+        const Vec3 velocityB = constraint.bodyB->linearVelocity + constraint.bodyB->angularVelocity.cross(constraint.rB);
+        const Scalar relativeVelocity = dot(row.direction, velocityB - velocityA);
+
+        const Scalar lambda = -row.mass * relativeVelocity;
+        row.impulse += lambda;
+        applyRow(constraint, row, lambda);
+    }
+}
+
 void JointSolver3::solveVelocitiesOnce()
 {
     for (Constraint& constraint : m_constraints)
     {
-        for (int i = 0; i < constraint.rowCount; ++i)
-        {
-            Row& row = constraint.rows[i];
-            const Vec3 velocityA =
-                constraint.bodyA->linearVelocity + constraint.bodyA->angularVelocity.cross(constraint.rA);
-            const Vec3 velocityB =
-                constraint.bodyB->linearVelocity + constraint.bodyB->angularVelocity.cross(constraint.rB);
-            const Scalar relativeVelocity = dot(row.direction, velocityB - velocityA);
-
-            const Scalar lambda = -row.mass * relativeVelocity;
-            row.impulse += lambda;
-            applyRow(constraint, row, lambda);
-        }
+        solveConstraintVelocities(constraint);
     }
 }
 
@@ -184,58 +275,62 @@ void JointSolver3::solvePositionsOnce(const JointConfig& config)
 {
     for (Constraint& constraint : m_constraints)
     {
-        if (constraint.joint->type == JointType3::Distance)
+        solveConstraintPositions(constraint, config);
+    }
+}
+
+void JointSolver3::solveConstraintPositions(Constraint& constraint, const JointConfig& config)
+{
+    if (constraint.joint->type == JointType3::Distance)
+    {
+        Vec3 error = constraint.bodyB->transform.transformPoint(constraint.joint->localAnchorB) -
+                     constraint.bodyA->transform.transformPoint(constraint.joint->localAnchorA);
+        const Scalar currentLength = length(error);
+        const Vec3 axis = currentLength > kEpsilon ? error / currentLength : Vec3(Scalar(0), Scalar(1), Scalar(0));
+
+        Scalar correction = config.positionCorrectionRate * (currentLength - constraint.joint->length);
+        correction = std::max(-config.maxLinearCorrection, std::min(config.maxLinearCorrection, correction));
+        if (std::fabs(correction) <= kEpsilon)
         {
-            Vec3 error = constraint.bodyB->transform.transformPoint(constraint.joint->localAnchorB) -
-                         constraint.bodyA->transform.transformPoint(constraint.joint->localAnchorA);
-            const Scalar currentLength = length(error);
-            const Vec3 axis = currentLength > kEpsilon ? error / currentLength : Vec3(Scalar(0), Scalar(1), Scalar(0));
-
-            Scalar correction = config.positionCorrectionRate * (currentLength - constraint.joint->length);
-            correction = std::max(-config.maxLinearCorrection, std::min(config.maxLinearCorrection, correction));
-            if (std::fabs(correction) <= kEpsilon)
-            {
-                continue;
-            }
-
-            constraint.rA = anchorOffset(*constraint.bodyA, constraint.joint->localAnchorA);
-            constraint.rB = anchorOffset(*constraint.bodyB, constraint.joint->localAnchorB);
-            const Scalar k = constraint.invMassA + constraint.invMassB +
-                             angularMassTerm(*constraint.bodyA, constraint.rA, axis) +
-                             angularMassTerm(*constraint.bodyB, constraint.rB, axis);
-            if (k <= kEpsilon)
-            {
-                continue;
-            }
-
-            applyPositionImpulse(constraint, axis, -correction / k);
+            return;
         }
-        else
+
+        constraint.rA = anchorOffset(*constraint.bodyA, constraint.joint->localAnchorA);
+        constraint.rB = anchorOffset(*constraint.bodyB, constraint.joint->localAnchorB);
+        const Scalar k = constraint.invMassA + constraint.invMassB +
+                         angularMassTerm(*constraint.bodyA, constraint.rA, axis) +
+                         angularMassTerm(*constraint.bodyB, constraint.rB, axis);
+        if (k <= kEpsilon)
         {
-            for (int i = 0; i < 3; ++i)
-            {
-                const Vec3 error = constraint.bodyB->transform.transformPoint(constraint.joint->localAnchorB) -
-                                   constraint.bodyA->transform.transformPoint(constraint.joint->localAnchorA);
-                const Vec3 direction = Vec3::axis(i);
-                Scalar correction = config.positionCorrectionRate * dot(error, direction);
-                correction = std::max(-config.maxLinearCorrection, std::min(config.maxLinearCorrection, correction));
-                if (std::fabs(correction) <= kEpsilon)
-                {
-                    continue;
-                }
-
-                constraint.rA = anchorOffset(*constraint.bodyA, constraint.joint->localAnchorA);
-                constraint.rB = anchorOffset(*constraint.bodyB, constraint.joint->localAnchorB);
-                const Scalar k = constraint.invMassA + constraint.invMassB +
-                                 angularMassTerm(*constraint.bodyA, constraint.rA, direction) +
-                                 angularMassTerm(*constraint.bodyB, constraint.rB, direction);
-                if (k <= kEpsilon)
-                {
-                    continue;
-                }
-                applyPositionImpulse(constraint, direction, -correction / k);
-            }
+            return;
         }
+
+        applyPositionImpulse(constraint, axis, -correction / k);
+        return;
+    }
+
+    for (int i = 0; i < 3; ++i)
+    {
+        const Vec3 error = constraint.bodyB->transform.transformPoint(constraint.joint->localAnchorB) -
+                           constraint.bodyA->transform.transformPoint(constraint.joint->localAnchorA);
+        const Vec3 direction = Vec3::axis(i);
+        Scalar correction = config.positionCorrectionRate * dot(error, direction);
+        correction = std::max(-config.maxLinearCorrection, std::min(config.maxLinearCorrection, correction));
+        if (std::fabs(correction) <= kEpsilon)
+        {
+            continue;
+        }
+
+        constraint.rA = anchorOffset(*constraint.bodyA, constraint.joint->localAnchorA);
+        constraint.rB = anchorOffset(*constraint.bodyB, constraint.joint->localAnchorB);
+        const Scalar k = constraint.invMassA + constraint.invMassB +
+                         angularMassTerm(*constraint.bodyA, constraint.rA, direction) +
+                         angularMassTerm(*constraint.bodyB, constraint.rB, direction);
+        if (k <= kEpsilon)
+        {
+            continue;
+        }
+        applyPositionImpulse(constraint, direction, -correction / k);
     }
 }
 
