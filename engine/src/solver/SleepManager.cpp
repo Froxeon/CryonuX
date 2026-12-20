@@ -50,6 +50,12 @@ void SleepManager::wakeTouching(World2& world, const std::vector<Manifold>& mani
         const bool activeA = bodyA->awake && (bodyA->isDynamic() || !isZero(bodyA->linearVelocity));
         const bool activeB = bodyB->awake && (bodyB->isDynamic() || !isZero(bodyB->linearVelocity));
 
+        // 传感器不传力，也就没有资格叫醒别人
+        if (bodyA->isSensor || bodyB->isSensor)
+        {
+            continue;
+        }
+
         if (activeA && bodyB->isDynamic() && !bodyB->awake)
         {
             bodyB->awake = true;
@@ -75,6 +81,12 @@ void SleepManager::wakeJointed(World2& world, const JointSet2& joints)
 
         const bool activeA = bodyA->awake && (bodyA->isDynamic() || !isZero(bodyA->linearVelocity));
         const bool activeB = bodyB->awake && (bodyB->isDynamic() || !isZero(bodyB->linearVelocity));
+
+        // 传感器不传力，也就没有资格叫醒别人
+        if (bodyA->isSensor || bodyB->isSensor)
+        {
+            return;
+        }
 
         if (activeA && bodyB->isDynamic() && !bodyB->awake)
         {

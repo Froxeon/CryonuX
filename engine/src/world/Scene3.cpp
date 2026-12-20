@@ -7,6 +7,7 @@
 #include "cryo/collision3/NarrowPhase3.h"
 #include "cryo/core/Types.h"
 #include "cryo/dynamics/Integrator.h"
+#include "cryo/query/RayCast3.h"
 
 namespace cryo
 {
@@ -53,9 +54,20 @@ bool sameTransform(const Transform3& lhs, const Transform3& rhs)
 Scene3::Scene3()
 {
     m_world.gravity = World3::defaultGravity();
-    // 关节连接的两块默认不互撞：它们本来就贴着，硬算接触只会互相顶开
+    // 关节连接的两块默认不互撞：它们本来就贴着，硬算接触只会互相顶开。
+    // 层过滤也在同一处做：双方 category 与对方 mask 都要放行。
     m_broadphase.pairFilter = [this](ColliderId a, ColliderId b) {
-        return !m_jointFilterPairs.contains(jointPairKey(a.index, b.index));
+        if (m_jointFilterPairs.contains(jointPairKey(a.index, b.index)))
+        {
+            return false;
+        }
+        const Body3* bodyA = m_world.getBody(BodyHandle{a.index, a.generation});
+        const Body3* bodyB = m_world.getBody(BodyHandle{b.index, b.generation});
+        if (bodyA == nullptr || bodyB == nullptr)
+        {
+            return true;
+        }
+        return (bodyA->categoryBits & bodyB->maskBits) != 0 && (bodyB->categoryBits & bodyA->maskBits) != 0;
     };
 }
 
@@ -404,6 +416,12 @@ void Scene3::wakeTouching()
         const bool activeA = bodyA->awake && (bodyA->isDynamic() || !isZero(bodyA->linearVelocity));
         const bool activeB = bodyB->awake && (bodyB->isDynamic() || !isZero(bodyB->linearVelocity));
 
+        // 传感器不传递任何动力，也就没有资格叫醒别人：穿过触发区的箱子该睡就睡。
+        if (bodyA->isSensor || bodyB->isSensor)
+        {
+            continue;
+        }
+
         if (activeA && bodyB->isDynamic() && !bodyB->awake)
         {
             bodyB->awake = true;
@@ -725,7 +743,10 @@ void Scene3::innerStep(Scalar h)
     forEachTickBody([&](Body3& body) { clearAccumulators(body); }, kIntegrateParallelThreshold);
     simulationTime += h;
 
-    // 9. 缓存本帧流形，作为下一帧的预热来源。
+    // 9. 与上一帧流形做差分，产出本子步的接触事件（要在覆盖缓存之前）。
+    computeContactEvents();
+
+    // 10. 缓存本帧流形，作为下一帧的预热来源。
     // 写成有序数组：容量复用、零逐节点分配，查询侧是连续内存二分。
     m_previousManifolds.clear();
     m_previousManifolds.reserve(m_manifolds.size());
@@ -737,6 +758,66 @@ void Scene3::innerStep(Scalar h)
               [](const std::pair<std::uint64_t, Manifold3>& lhs, const std::pair<std::uint64_t, Manifold3>& rhs) {
                   return lhs.first < rhs.first;
               });
+}
+
+void Scene3::computeContactEvents()
+{
+    m_contactEvents.clear();
+    // 两侧都按配对 key 升序：一次归并就能同时得到 Begin/Persist（在本帧表里）
+    // 和 End（只在上一帧表里）。传感器配对也照报，只是带 sensor 标记。
+    std::size_t previous = 0;
+    const std::size_t previousCount = m_previousManifolds.size();
+
+    auto appendEnd = [this](const std::pair<std::uint64_t, Manifold3>& entry) {
+        ContactEvent3 event;
+        event.phase = ContactPhase::End;
+        event.bodyA = BodyHandle{entry.second.a.index, entry.second.a.generation};
+        event.bodyB = BodyHandle{entry.second.b.index, entry.second.b.generation};
+        event.normal = entry.second.normal;
+        event.pointCount = 0;
+        const Body3* bodyA = m_world.getBody(event.bodyA);
+        const Body3* bodyB = m_world.getBody(event.bodyB);
+        if (bodyA != nullptr && entry.second.pointCount > 0)
+        {
+            event.point = bodyA->transform.transformPoint(entry.second.points[0].localAnchorA);
+        }
+        event.sensor = (bodyA != nullptr && bodyA->isSensor) || (bodyB != nullptr && bodyB->isSensor);
+        m_contactEvents.push_back(event);
+    };
+
+    for (const Manifold3& manifold : m_manifolds)
+    {
+        const std::uint64_t key = manifold.key();
+        while (previous < previousCount && m_previousManifolds[previous].first < key)
+        {
+            appendEnd(m_previousManifolds[previous]);
+            ++previous;
+        }
+        const bool persist = previous < previousCount && m_previousManifolds[previous].first == key;
+        if (persist)
+        {
+            ++previous;
+        }
+
+        ContactEvent3 event;
+        event.phase = persist ? ContactPhase::Persist : ContactPhase::Begin;
+        event.bodyA = BodyHandle{manifold.a.index, manifold.a.generation};
+        event.bodyB = BodyHandle{manifold.b.index, manifold.b.generation};
+        event.normal = manifold.normal;
+        event.pointCount = manifold.pointCount;
+        const Body3* bodyA = m_world.getBody(event.bodyA);
+        const Body3* bodyB = m_world.getBody(event.bodyB);
+        if (bodyA != nullptr && manifold.pointCount > 0)
+        {
+            event.point = bodyA->transform.transformPoint(manifold.points[0].localAnchorA);
+        }
+        event.sensor = (bodyA != nullptr && bodyA->isSensor) || (bodyB != nullptr && bodyB->isSensor);
+        m_contactEvents.push_back(event);
+    }
+    for (; previous < previousCount; ++previous)
+    {
+        appendEnd(m_previousManifolds[previous]);
+    }
 }
 
 void Scene3::step(Scalar realTimeStep)
@@ -1097,6 +1178,135 @@ void Scene3::refreshStreaming()
         }
     }
     m_streamedOutCount = count;
+}
+
+namespace
+{
+
+/// 查询结果的排序：先按距离，再按体槽位。两者都定下来，同一帧的多次查询
+/// 才是可复现的（对等距的两个体，谁排在前面不能取决于树的遍历顺序）。
+bool rayHitLess(const Scene3::RayHit3& lhs, const Scene3::RayHit3& rhs)
+{
+    if (lhs.distance != rhs.distance)
+    {
+        return lhs.distance < rhs.distance;
+    }
+    return lhs.body.index < rhs.body.index;
+}
+
+} // namespace
+
+std::vector<Scene3::RayHit3> Scene3::rayCastAll(const Vec3& origin, const Vec3& direction, Scalar maxDistance) const
+{
+    std::vector<RayHit3> hits;
+    const Scalar directionLength = length(direction);
+    if (directionLength <= kEpsilon || maxDistance <= Scalar(0))
+    {
+        return hits;
+    }
+    const Vec3 unit = direction * (Scalar(1) / directionLength);
+
+    std::vector<ColliderId> candidates;
+    m_broadphase.queryRay(origin, unit, maxDistance, candidates);
+
+    const Ray3 ray = Ray3::fromOriginDirection(origin, unit, maxDistance);
+    for (const ColliderId id : candidates)
+    {
+        if (id.index >= m_shapes.size())
+        {
+            continue;
+        }
+        const ShapeSlot& slot = m_shapes[id.index];
+        if (!slot.active || slot.streamedOut)
+        {
+            continue;
+        }
+        const Body3* body = m_world.getBody(BodyHandle{id.index, id.generation});
+        if (body == nullptr)
+        {
+            continue;
+        }
+
+        ShapeRayHit3 shapeHit;
+        if (!rayCastShape(slot.shape, body->transform, ray, shapeHit))
+        {
+            continue;
+        }
+
+        RayHit3 hit;
+        hit.body = BodyHandle{id.index, id.generation};
+        hit.point = shapeHit.point;
+        hit.normal = shapeHit.normal;
+        hit.distance = shapeHit.distance;
+        hits.push_back(hit);
+    }
+
+    std::sort(hits.begin(), hits.end(), rayHitLess);
+    return hits;
+}
+
+bool Scene3::rayCast(const Vec3& origin, const Vec3& direction, Scalar maxDistance, RayHit3& hit) const
+{
+    const std::vector<RayHit3> hits = rayCastAll(origin, direction, maxDistance);
+    if (hits.empty())
+    {
+        return false;
+    }
+    hit = hits.front();
+    return true;
+}
+
+std::vector<BodyHandle> Scene3::overlapAabb(const Aabb3& box) const
+{
+    std::vector<ColliderId> candidates;
+    m_broadphase.queryAabb(box, candidates);
+
+    std::vector<BodyHandle> bodies;
+    bodies.reserve(candidates.size());
+    for (const ColliderId id : candidates)
+    {
+        if (id.index >= m_shapes.size())
+        {
+            continue;
+        }
+        const ShapeSlot& slot = m_shapes[id.index];
+        if (!slot.active || slot.streamedOut)
+        {
+            continue;
+        }
+        if (m_world.getBody(BodyHandle{id.index, id.generation}) == nullptr)
+        {
+            continue;
+        }
+        bodies.push_back(BodyHandle{id.index, id.generation});
+    }
+    // 槽位升序，与 World::forEachBody 的顺序一致
+    std::sort(bodies.begin(), bodies.end(), [](BodyHandle lhs, BodyHandle rhs) { return lhs.index < rhs.index; });
+    return bodies;
+}
+
+std::vector<BodyHandle> Scene3::overlapShape(const Shape3& shape, const Transform3& transform) const
+{
+    const Aabb3 box = computeAabb(shape, transform);
+    const std::vector<BodyHandle> candidates = overlapAabb(box);
+
+    std::vector<BodyHandle> bodies;
+    for (const BodyHandle handle : candidates)
+    {
+        const Body3* body = m_world.getBody(handle);
+        const Shape3* otherShape = getShape(handle);
+        if (body == nullptr || otherShape == nullptr)
+        {
+            continue;
+        }
+        // 宽相只给候选：真正算不算"重叠"由窄相流形决定，margin 取 0 要求真接触
+        const Manifold3 manifold = collide3(shape, transform, *otherShape, body->transform, Scalar(0));
+        if (manifold.pointCount > 0)
+        {
+            bodies.push_back(handle);
+        }
+    }
+    return bodies;
 }
 
 } // namespace cryo

@@ -74,6 +74,16 @@ const Shape* CollisionWorld::shapeBySlot(std::uint32_t slot) const
     return entry.alive ? &entry.shape : nullptr;
 }
 
+BodyHandle CollisionWorld::handleBySlot(std::uint32_t slot) const
+{
+    if (slot >= m_entries.size())
+    {
+        return BodyHandle{};
+    }
+    const Entry& entry = m_entries[slot];
+    return entry.alive ? entry.handle : BodyHandle{};
+}
+
 void CollisionWorld::dropEntry(int index)
 {
     Entry& entry = m_entries[static_cast<std::size_t>(index)];

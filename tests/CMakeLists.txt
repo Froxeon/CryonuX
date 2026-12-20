@@ -21,6 +21,11 @@ add_executable(cryo_tests
     collision3/Shape3Tests.cpp
     dynamics3/Joint3Tests.cpp
     world3/Scene3Tests.cpp
+    query/Query2Tests.cpp
+    events/Events2Tests.cpp
+    events/Events3Tests.cpp
+    snapshot/Snapshot3Tests.cpp
+    modules/Modules3Tests.cpp
     solver/SolverTests.cpp
     solver/JointTests.cpp
     solver/CcdTests.cpp)
@@ -29,3 +34,4 @@ target_include_directories(cryo_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(cryo_tests PRIVATE cryo::engine)
 
 add_test(NAME cryo_tests COMMAND cryo_tests)
+

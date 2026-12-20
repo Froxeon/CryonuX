@@ -2,6 +2,8 @@
 
 #include <algorithm>
 
+#include "cryo/query/RayCast3.h"
+
 namespace cryo
 {
 
@@ -39,6 +41,87 @@ bool pairLess(const std::pair<ColliderId, ColliderId>& lhs, const std::pair<Coll
 }
 
 } // namespace
+
+void BroadPhase3::queryAabb(const Aabb3& box, std::vector<ColliderId>& out) const
+{
+    out.clear();
+    if (m_root < 0)
+    {
+        return;
+    }
+
+    // 显式栈的深度优先：树高 O(log n)，栈按树高开不会退化
+    int stack[64];
+    int top = 0;
+    stack[top++] = m_root;
+    while (top > 0)
+    {
+        const int nodeIndex = stack[--top];
+        const Node& node = m_nodes[static_cast<std::size_t>(nodeIndex)];
+        if (!node.aabb.overlaps(box))
+        {
+            continue;
+        }
+        if (isLeaf(nodeIndex))
+        {
+            const Proxy& proxy = m_proxies[static_cast<std::size_t>(node.proxy)];
+            // 命中判定用紧盒：胖盒只负责"少走子树"，不能多报
+            if (proxy.active && proxy.tight.overlaps(box))
+            {
+                out.push_back(proxy.id);
+            }
+            continue;
+        }
+        if (top + 2 <= 64)
+        {
+            stack[top++] = node.child1;
+            stack[top++] = node.child2;
+        }
+    }
+}
+
+void BroadPhase3::queryRay(const Vec3& origin, const Vec3& direction, Scalar maxDistance,
+                           std::vector<ColliderId>& out) const
+{
+    out.clear();
+    if (m_root < 0)
+    {
+        return;
+    }
+
+    int stack[64];
+    int top = 0;
+    stack[top++] = m_root;
+    while (top > 0)
+    {
+        const int nodeIndex = stack[--top];
+        const Node& node = m_nodes[static_cast<std::size_t>(nodeIndex)];
+        Scalar tEnter = Scalar(0);
+        if (!rayCastAabb(node.aabb, origin, direction, maxDistance, tEnter))
+        {
+            continue;
+        }
+        if (isLeaf(nodeIndex))
+        {
+            const Proxy& proxy = m_proxies[static_cast<std::size_t>(node.proxy)];
+            if (!proxy.active)
+            {
+                continue;
+            }
+            // 叶子再按紧盒收一次，把胖盒外扩出来的空当剔掉
+            if (rayCastAabb(proxy.tight, origin, direction, maxDistance, tEnter))
+            {
+                out.push_back(proxy.id);
+            }
+            continue;
+        }
+        if (top + 2 <= 64)
+        {
+            stack[top++] = node.child1;
+            stack[top++] = node.child2;
+        }
+    }
+}
 
 void BroadPhase3::setAabb(ColliderId id, const Aabb3& aabb)
 {

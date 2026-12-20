@@ -69,6 +69,12 @@ void ContactSolver::prepare(World2& world, std::vector<Manifold>& manifolds, con
             continue;
         }
 
+        // 传感器：流形照留（事件要它），但一个冲量都不施加。
+        if (bodyA->isSensor || bodyB->isSensor)
+        {
+            continue;
+        }
+
         const Scalar invMassA = dynamicA ? bodyA->invMass() : Scalar(0);
         const Scalar invMassB = dynamicB ? bodyB->invMass() : Scalar(0);
         const Scalar invIA =
@@ -78,9 +84,11 @@ void ContactSolver::prepare(World2& world, std::vector<Manifold>& manifolds, con
             (dynamicB && bodyB->inertiaWorld.value > Scalar(kEpsilon)) ? Scalar(1) / bodyB->inertiaWorld.value
                                                                        : Scalar(0);
 
-        // 摩擦取几何平均（与接触面积无关的量级），恢复系数取较大者
-        const Scalar friction = std::sqrt(bodyA->friction * bodyB->friction);
-        const Scalar restitution = std::max(bodyA->restitution, bodyB->restitution);
+        // 材质合成：默认仍是摩擦几何平均、恢复系数取较大者，但可由 Body 上的规则改写
+        const Scalar friction = combineMaterial(bodyA->friction, bodyB->friction, bodyA->frictionRule,
+                                               bodyB->frictionRule);
+        const Scalar restitution = combineMaterial(bodyA->restitution, bodyB->restitution,
+                                                  bodyA->restitutionRule, bodyB->restitutionRule);
 
         for (int i = 0; i < manifold.pointCount; ++i)
         {

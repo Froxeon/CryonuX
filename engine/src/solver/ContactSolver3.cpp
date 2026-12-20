@@ -220,13 +220,21 @@ void ContactSolver3::prepare(World3& world, std::vector<Manifold3>& manifolds, c
             continue;
         }
 
+        // 传感器：流形照留（事件要它），但一个冲量都不施加。
+        if (bodyA->isSensor || bodyB->isSensor)
+        {
+            continue;
+        }
+
         PrepareItem item;
         item.manifold = &manifold;
         item.bodyA = bodyA;
         item.bodyB = bodyB;
         item.first = total;
-        item.friction = std::sqrt(bodyA->friction * bodyB->friction);
-        item.restitution = std::max(bodyA->restitution, bodyB->restitution);
+        item.friction = combineMaterial(bodyA->friction, bodyB->friction, bodyA->frictionRule,
+                                        bodyB->frictionRule);
+        item.restitution = combineMaterial(bodyA->restitution, bodyB->restitution, bodyA->restitutionRule,
+                                           bodyB->restitutionRule);
         item.invMassA = dynamicA ? bodyA->invMass() : Scalar(0);
         item.invMassB = dynamicB ? bodyB->invMass() : Scalar(0);
         buildTangentBasis(manifold.normal, item.tangent1, item.tangent2);

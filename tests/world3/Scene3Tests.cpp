@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "cryo/collision3/Shape3.h"
+#include "cryo/query/RayCast3.h"
 #include "cryo/world/Scene3.h"
 #include "support/TestFramework.h"
 
@@ -915,4 +916,151 @@ CRYO_TEST(World3Scene, ThreadedWorldStepIsBitIdentical)
         }
     }
     CRYO_CHECK(identical);
+}
+
+CRYO_TEST(World3Query, ShapeRayHitsSphereBoxAndCapsule)
+{
+    const Transform3 identity{};
+
+    // 球：半径 0.5 放在原点，从 z=5 朝 -z 打，命中距离 4.5，法线是 +z
+    {
+        const Shape3 sphere = Shape3::makeSphere(Scalar(0.5));
+        const Ray3 ray = Ray3::fromOriginDirection(Vec3(Scalar(0), Scalar(0), Scalar(5)),
+                                                  Vec3(Scalar(0), Scalar(0), Scalar(-1)), Scalar(10));
+        ShapeRayHit3 hit;
+        CRYO_REQUIRE(rayCastShape(sphere, identity, ray, hit));
+        CRYO_CHECK_APPROX_TOL(hit.distance, Scalar(4.5), Scalar(1e-5));
+        CRYO_CHECK_APPROX_TOL(hit.point[2], Scalar(0.5), Scalar(1e-5));
+        CRYO_CHECK_APPROX_TOL(hit.normal[2], Scalar(1), Scalar(1e-5));
+    }
+
+    // 盒：半长 1，从上方朝 -y 打，命中上表面 y=1
+    {
+        const Shape3 box = Shape3::makeBox(Vec3(Scalar(1), Scalar(1), Scalar(1)));
+        const Ray3 ray = Ray3::fromOriginDirection(Vec3(Scalar(0), Scalar(5), Scalar(0)),
+                                                  Vec3(Scalar(0), Scalar(-1), Scalar(0)), Scalar(10));
+        ShapeRayHit3 hit;
+        CRYO_REQUIRE(rayCastShape(box, identity, ray, hit));
+        CRYO_CHECK_APPROX_TOL(hit.distance, Scalar(4), Scalar(1e-5));
+        CRYO_CHECK_APPROX_TOL(hit.point[1], Scalar(1), Scalar(1e-5));
+        CRYO_CHECK_APPROX_TOL(hit.normal[1], Scalar(1), Scalar(1e-5));
+    }
+
+    // 胶囊：半径 0.25、半高 0.5（轴沿 Y），从侧面朝 -x 打，命中圆柱侧面 x=0.25
+    {
+        const Shape3 capsule = Shape3::makeCapsule(Scalar(0.25), Scalar(0.5));
+        const Ray3 ray = Ray3::fromOriginDirection(Vec3(Scalar(5), Scalar(0), Scalar(0)),
+                                                  Vec3(Scalar(-1), Scalar(0), Scalar(0)), Scalar(10));
+        ShapeRayHit3 hit;
+        CRYO_REQUIRE(rayCastShape(capsule, identity, ray, hit));
+        CRYO_CHECK_APPROX_TOL(hit.distance, Scalar(4.75), Scalar(1e-4));
+        CRYO_CHECK_APPROX_TOL(hit.normal[0], Scalar(1), Scalar(1e-4));
+    }
+
+    // 起点在形状内部不算命中：查询语义是"从外面打进去"
+    {
+        const Shape3 sphere = Shape3::makeSphere(Scalar(0.5));
+        const Ray3 inside = Ray3::fromOriginDirection(Vec3(Scalar(0), Scalar(0), Scalar(0)),
+                                                     Vec3(Scalar(0), Scalar(0), Scalar(1)), Scalar(10));
+        ShapeRayHit3 hit;
+        CRYO_CHECK(!rayCastShape(sphere, identity, inside, hit));
+    }
+
+    // 胶囊中段从内部往下打：不能报出"端球内壁"的假命中
+    {
+        const Shape3 capsule = Shape3::makeCapsule(Scalar(0.25), Scalar(0.5));
+        const Ray3 inside = Ray3::fromOriginDirection(Vec3(Scalar(0), Scalar(0), Scalar(0)),
+                                                     Vec3(Scalar(0), Scalar(-1), Scalar(0)), Scalar(10));
+        ShapeRayHit3 hit;
+        CRYO_CHECK(!rayCastShape(capsule, identity, inside, hit));
+
+        // 从胶囊正上方往下打：应该命中上端球的顶点 y = halfHeight + radius
+        const Ray3 above = Ray3::fromOriginDirection(Vec3(Scalar(0), Scalar(5), Scalar(0)),
+                                                    Vec3(Scalar(0), Scalar(-1), Scalar(0)), Scalar(10));
+        CRYO_REQUIRE(rayCastShape(capsule, identity, above, hit));
+        CRYO_CHECK_APPROX_TOL(hit.distance, Scalar(4.25), Scalar(1e-4));
+        CRYO_CHECK_APPROX_TOL(hit.point[1], Scalar(0.75), Scalar(1e-4));
+        CRYO_CHECK_APPROX_TOL(hit.normal[1], Scalar(1), Scalar(1e-4));
+    }
+}
+
+CRYO_TEST(World3Query, RayCastRespectsShapeOrientation)
+{
+    // 盒绕 Y 转 45°，射线沿 x 打过去，沿 x 的"厚度"变成 sqrt(2)
+    const Shape3 box = Shape3::makeBox(Vec3(Scalar(1), Scalar(1), Scalar(1)));
+    Transform3 transform;
+    transform.rotation = Rotation3::fromAxisAngle(Vec3(Scalar(0), Scalar(1), Scalar(0)), Scalar(0.7853981634));
+    const Ray3 ray = Ray3::fromOriginDirection(Vec3(Scalar(-5), Scalar(0), Scalar(0)),
+                                              Vec3(Scalar(1), Scalar(0), Scalar(0)), Scalar(10));
+    ShapeRayHit3 hit;
+    CRYO_REQUIRE(rayCastShape(box, transform, ray, hit));
+    CRYO_CHECK_APPROX_TOL(hit.distance, Scalar(5) - Scalar(1.4142135), Scalar(1e-3));
+    CRYO_CHECK(hit.normal[0] < Scalar(-0.5));
+}
+
+CRYO_TEST(World3Query, SceneRayCastFindsNearestBody)
+{
+    Scene3 scene;
+    scene.enableSleeping = false;
+    makeGround(scene);
+    const BodyHandle near = addStaticBox(scene, Vec3(Scalar(0), Scalar(1), Scalar(0)),
+                                         Vec3(Scalar(0.5), Scalar(0.5), Scalar(0.5)));
+    const BodyHandle far = addStaticBox(scene, Vec3(Scalar(0), Scalar(3), Scalar(0)),
+                                        Vec3(Scalar(0.5), Scalar(0.5), Scalar(0.5)));
+    run(scene, Scalar(0.05)); // 让宽相把代理挂进树
+
+    Scene3::RayHit3 hit;
+    CRYO_REQUIRE(scene.rayCast(Vec3(Scalar(0), Scalar(10), Scalar(0)), Vec3(Scalar(0), Scalar(-1), Scalar(0)),
+                               Scalar(50), hit));
+    // 最近的是 far（顶面 y=3.5）
+    CRYO_CHECK(hit.body == far);
+    CRYO_CHECK_APPROX_TOL(hit.distance, Scalar(6.5), Scalar(1e-4));
+
+    // 穿透射线：依次命中 far、near、地面
+    const std::vector<Scene3::RayHit3> all = scene.rayCastAll(
+        Vec3(Scalar(0), Scalar(10), Scalar(0)), Vec3(Scalar(0), Scalar(-1), Scalar(0)), Scalar(50));
+    CRYO_REQUIRE(all.size() == 3);
+    CRYO_REQUIRE(all[0].body == far);
+    CRYO_REQUIRE(all[1].body == near);
+    for (std::size_t i = 1; i < all.size(); ++i)
+    {
+        CRYO_CHECK(all[i - 1].distance <= all[i].distance);
+    }
+
+    // 打空：射线朝上
+    CRYO_CHECK(!scene.rayCast(Vec3(Scalar(0), Scalar(10), Scalar(0)), Vec3(Scalar(0), Scalar(1), Scalar(0)),
+                              Scalar(50), hit));
+}
+
+CRYO_TEST(World3Query, OverlapQueriesFilterByRealContact)
+{
+    Scene3 scene;
+    scene.enableSleeping = false;
+    makeGround(scene);
+    const BodyHandle box = addStaticBox(scene, Vec3(Scalar(2), Scalar(0.5), Scalar(0)),
+                                        Vec3(Scalar(0.5), Scalar(0.5), Scalar(0.5)));
+    const BodyHandle other = addStaticBox(scene, Vec3(Scalar(6), Scalar(0.5), Scalar(0)),
+                                          Vec3(Scalar(0.5), Scalar(0.5), Scalar(0.5)));
+    run(scene, Scalar(0.05));
+
+    // AABB 查询：只圈住 box 附近
+    Aabb3 box2;
+    box2.lower = Vec3(Scalar(1), Scalar(-1), Scalar(-1));
+    box2.upper = Vec3(Scalar(3), Scalar(2), Scalar(1));
+    const std::vector<BodyHandle> inAabb = scene.overlapAabb(box2);
+    CRYO_REQUIRE(std::find(inAabb.begin(), inAabb.end(), box) != inAabb.end());
+    CRYO_CHECK(std::find(inAabb.begin(), inAabb.end(), other) == inAabb.end());
+
+    // 形状查询：大球罩住 box，命中 box（真接触），不命中 6 米外的那个
+    const Shape3 probe = Shape3::makeSphere(Scalar(1.5));
+    Transform3 probeTransform;
+    probeTransform.position = Vec3(Scalar(2), Scalar(0.5), Scalar(0));
+    const std::vector<BodyHandle> inShape = scene.overlapShape(probe, probeTransform);
+    CRYO_REQUIRE(std::find(inShape.begin(), inShape.end(), box) != inShape.end());
+    CRYO_CHECK(std::find(inShape.begin(), inShape.end(), other) == inShape.end());
+
+    // 空查询：形状悬在空中
+    Transform3 emptyTransform;
+    emptyTransform.position = Vec3(Scalar(2), Scalar(20), Scalar(0));
+    CRYO_CHECK(scene.overlapShape(probe, emptyTransform).empty());
 }

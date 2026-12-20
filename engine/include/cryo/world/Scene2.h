@@ -2,12 +2,15 @@
 
 #include <cstdint>
 #include <set>
+#include <utility>
+#include <vector>
 
 #include "cryo/collision/CollisionWorld.h"
 #include "cryo/dynamics/Joint.h"
 #include "cryo/solver/ContactSolver.h"
 #include "cryo/solver/JointSolver.h"
 #include "cryo/solver/SleepManager.h"
+#include "cryo/world/ContactEvent.h"
 
 namespace cryo
 {
@@ -53,9 +56,20 @@ public:
     Scene2()
     {
         m_world.gravity = World2::defaultGravity();
-        // 关节连接的两块默认不互相碰撞：它们本来就贴着，硬算接触只会互相顶开
+        // 关节连接的两块默认不互相碰撞：它们本来就贴着，硬算接触只会互相顶开。
+        // 层过滤也在同一处：双方 category 与对方 mask 都要放行。
         m_collision.pairFilter = [this](std::uint32_t slotA, std::uint32_t slotB) {
-            return !m_jointFilterPairs.contains(pairKey(slotA, slotB));
+            if (m_jointFilterPairs.contains(pairKey(slotA, slotB)))
+            {
+                return false;
+            }
+            const Body2* bodyA = m_world.getBody(m_collision.handleBySlot(slotA));
+            const Body2* bodyB = m_world.getBody(m_collision.handleBySlot(slotB));
+            if (bodyA == nullptr || bodyB == nullptr)
+            {
+                return true;
+            }
+            return (bodyA->categoryBits & bodyB->maskBits) != 0 && (bodyB->categoryBits & bodyA->maskBits) != 0;
         };
     }
 
@@ -163,9 +177,40 @@ public:
     int jointCount() const { return static_cast<int>(m_jointSet.liveCount()); }
     int contactPointCount() const;
 
+    // ---------------- 查询（阶段八）：射线 / 重叠 ----------------
+
+    struct RayHit2
+    {
+        BodyHandle body{};
+        Vec2 point{};
+        Vec2 normal{};
+        Scalar distance{0};
+    };
+
+    /// 最近命中。等距时按体槽位升序取胜者，结果与遍历顺序无关。
+    bool rayCast(const Vec2& origin, const Vec2& direction, Scalar maxDistance, RayHit2& hit) const;
+
+    /// 射线路径上的全部命中，按距离升序。
+    std::vector<RayHit2> rayCastAll(const Vec2& origin, const Vec2& direction, Scalar maxDistance) const;
+
+    /// 与 AABB 重叠的体。
+    std::vector<BodyHandle> overlapAabb(const Aabb2& box) const;
+
+    /// 与给定形状重叠的体（窄相流形判定，margin 取 0）。
+    std::vector<BodyHandle> overlapShape(const Shape& shape, const Transform2& transform) const;
+
+    // ---------------- 事件（阶段八）：接触生命周期 ----------------
+
+    /// 上一子步派发出来的接触事件。每个 innerStep 开头清空、结尾重填，
+    /// 顺序固定（Begin/Persist 按配对 key 升序在前，End 按配对 key 升序在后）。
+    const std::vector<ContactEvent2>& contactEvents() const { return m_contactEvents; }
+
 private:
     /// 不含 CCD 细分的单步：一帧物理的全部环节。
     void innerStep(Scalar h);
+
+    /// 与上一子步的流形表做差分，产出 Begin/Persist/End 事件。
+    void computeContactEvents();
 
     /// 按最快动态刚落体算这一帧要切几段（至少 1）。
     int computeCcdSubSteps(Scalar h) const;
@@ -197,6 +242,11 @@ private:
     JointSolver m_jointSolver;
     SleepManager m_sleep;
     std::set<std::uint64_t> m_jointFilterPairs;
+    /// 上一子步的流形（按配对键排序）：预热之外，事件差分也靠它。
+    std::vector<std::pair<std::uint64_t, Manifold>> m_previousManifolds;
+    /// 本子步流形的排序副本（差分用，容量复用，零逐节点分配）。
+    std::vector<std::pair<std::uint64_t, Manifold>> m_sortedManifolds;
+    std::vector<ContactEvent2> m_contactEvents;
 };
 
 } // namespace cryo

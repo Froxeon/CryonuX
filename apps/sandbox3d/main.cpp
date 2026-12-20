@@ -34,6 +34,8 @@
 #include <vector>
 
 #include "cryo/collision3/Shape3.h"
+#include "cryo/modules/Ragdoll3.h"
+#include "cryo/modules/RaycastVehicle3.h"
 #include "cryo/world/Scene3.h"
 
 using namespace cryo;
@@ -620,6 +622,10 @@ void renderGround(const View& view)
 
 Scene3 gScene;
 std::vector<BodyHandle> gBodies;
+/// 载具要每步施加悬挂力，所以必须在沙盒里活一份；
+/// 布娃娃是纯刚体 + 关节，塞进 gBodies 就能渲染、能清场，不需要额外持有。
+RaycastVehicle3 gVehicle;
+bool gHasVehicle = false;
 BodyHandle gGround{};
 bool gGroundReady = false;
 ShapeType3 gSpawnType = ShapeType3::Box;
@@ -704,6 +710,15 @@ BodyHandle spawnShape(ShapeType3 type, Scalar size, const Vec3& position, const 
 
 void clearDynamicBodies()
 {
+    // 载具的底盘也在 gBodies 里：先把它摘出来交给载具自己删，
+    // 免得"底盘被删了但载具还拿着句柄"这种悬空状态。
+    if (gHasVehicle)
+    {
+        const BodyHandle chassis = gVehicle.chassis();
+        gBodies.erase(std::remove(gBodies.begin(), gBodies.end(), chassis), gBodies.end());
+        gVehicle.destroy(gScene);
+        gHasVehicle = false;
+    }
     for (const BodyHandle handle : gBodies)
     {
         gScene.destroyBody(handle);
@@ -755,6 +770,49 @@ void dropBurst()
         spawnShape(type, size, position, Vec3(nextRandom() * Scalar(1.5), Scalar(0), nextRandom() * Scalar(1.5)),
                 nextRandom() * Scalar(3));
     }
+}
+
+void spawnRagdoll()
+{
+    RagdollDef3 def;
+    def.position = Vec3(Scalar(0), Scalar(2.6), Scalar(0));
+    Ragdoll3 ragdoll;
+    ragdoll.build(gScene, def);
+    if (!ragdoll.valid())
+    {
+        return;
+    }
+    // 侧向一推：让它落地时有点动静，而不是笔直地掉下去
+    ragdoll.applyImpact(gScene, ragdoll.centerOfMass(gScene), Vec3(Scalar(70), Scalar(30), Scalar(-45)));
+    for (const BodyHandle handle : ragdoll.bodies())
+    {
+        gBodies.push_back(handle);
+    }
+    gScene.wakeAll();
+}
+
+void spawnVehicle()
+{
+    if (gHasVehicle)
+    {
+        return;
+    }
+    VehicleDef3 def;
+    def.position = Vec3(Scalar(0), Scalar(1.2), Scalar(-6.5));
+    def.wheels = {
+        WheelDef3{Vec3(Scalar(-0.8), Scalar(-0.35), Scalar(1.2)), Scalar(0.32), true, false},
+        WheelDef3{Vec3(Scalar(0.8), Scalar(-0.35), Scalar(1.2)), Scalar(0.32), true, false},
+        WheelDef3{Vec3(Scalar(-0.8), Scalar(-0.35), Scalar(-1.2)), Scalar(0.32), false, true},
+        WheelDef3{Vec3(Scalar(0.8), Scalar(-0.35), Scalar(-1.2)), Scalar(0.32), false, true},
+    };
+    gVehicle.build(gScene, def);
+    if (!gVehicle.valid())
+    {
+        return;
+    }
+    gHasVehicle = true;
+    gBodies.push_back(gVehicle.chassis());
+    gScene.wakeAll();
 }
 
 void explodeScene()
@@ -819,6 +877,16 @@ void renderScene()
         }
         emitBodyMesh(view, *body, *shape, paletteColor(static_cast<int>(handle.index)));
     }
+
+    // 射线悬挂的轮子没有刚体，画成小球挂上去，方便看清车是怎么"站"在四条射线上的
+    if (gHasVehicle)
+    {
+        for (std::size_t index = 0; index < gVehicle.def().wheels.size(); ++index)
+        {
+            emitSphereMesh(view, gVehicle.wheelWorldPosition(gScene, index), gVehicle.def().wheels[index].radius,
+                           0x2a2f3au);
+        }
+    }
 }
 
 // ---------------------------------------------------------------- 窗口与 HUD
@@ -878,7 +946,8 @@ void drawHud()
         SetTextColor(gMemoryDc, RGB(140, 156, 178));
         line("LMB drag orbit   MMB drag pan   wheel zoom   RMB click spawn at cursor");
         line("1 box   2 sphere   3 capsule   [ ] size   Space drop   E explode");
-        line("C clear   R reset   P pause   N step   G gravity   F11 fullscreen   H help");
+        line("T ragdoll   V vehicle   C clear   R reset   P pause   N step   G gravity");
+        line("F11 fullscreen   H help");
     }
 
     // 准星：让"右键在这个位置生成"有落点感
@@ -1002,6 +1071,12 @@ void handleKeyDown(int key)
         break;
     case 'E':
         explodeScene();
+        break;
+    case 'T':
+        spawnRagdoll();
+        break;
+    case 'V':
+        spawnVehicle();
         break;
     case 'H':
         gShowHelp = !gShowHelp;
@@ -1177,11 +1252,29 @@ bool saveBmp(const char* path)
     return true;
 }
 
-int renderShot(const char* path, double seconds, const char* cameraSpec)
+int renderShot(const char* path, double seconds, const char* cameraSpec, const char* demo)
 {
     resizeFramebuffer(1400, 880);
     resetScene();
 
+    if (demo != nullptr)
+    {
+        // 演示模式下把砖塔清掉：布娃娃和车才是画面主体
+        clearDynamicBodies();
+        if (std::strcmp(demo, "ragdoll") == 0)
+        {
+            spawnRagdoll();
+        }
+        else if (std::strcmp(demo, "vehicle") == 0)
+        {
+            spawnVehicle();
+        }
+        else if (std::strcmp(demo, "both") == 0)
+        {
+            spawnRagdoll();
+            spawnVehicle();
+        }
+    }
 
     // 可选：固定机位拍对比图，避免"每次截图角度都不一样"
     if (cameraSpec != nullptr)
@@ -1210,6 +1303,10 @@ int renderShot(const char* path, double seconds, const char* cameraSpec)
     const int steps = static_cast<int>(seconds * 120.0);
     for (int i = 0; i < steps; ++i)
     {
+        if (gHasVehicle)
+        {
+            gVehicle.update(gScene, Scalar(1.0) / Scalar(120.0));
+        }
         gScene.subStep(Scalar(1.0) / Scalar(120.0));
     }
 
@@ -1227,6 +1324,7 @@ int main(int argc, char** argv)
 {
     const char* shotPath = nullptr;
     const char* cameraSpec = nullptr;
+    const char* demoSpec = nullptr;
     double shotSeconds = 3.0;
     for (int i = 1; i < argc; ++i)
     {
@@ -1242,13 +1340,17 @@ int main(int argc, char** argv)
         {
             cameraSpec = argv[++i];
         }
+        else if (std::strcmp(argv[i], "--demo") == 0 && (i + 1) < argc)
+        {
+            demoSpec = argv[++i];
+        }
 
 
     }
 
     if (shotPath != nullptr)
     {
-        return renderShot(shotPath, shotSeconds, cameraSpec);
+        return renderShot(shotPath, shotSeconds, cameraSpec, demoSpec);
     }
 
     const HINSTANCE instance = GetModuleHandleA(nullptr);
@@ -1322,8 +1424,28 @@ int main(int argc, char** argv)
 
         if (!gPaused)
         {
+            // 自己驱动固定子步而不是 gScene.step(dt)：载具的悬挂力必须**每个子步**施加一次，
+            // 按帧施加等于把弹簧力按整帧积分，车会像踩在弹簧床上一样抖。
+            Scalar accumulator = gScene.accumulator + Scalar(deltaTime);
+            const Scalar fixedStep = gScene.fixedTimeStep;
+            const Scalar maxTime = fixedStep * Scalar(gScene.maxSubSteps);
+            accumulator = std::min(accumulator, maxTime);
+            const Scalar epsilon = fixedStep * Scalar(1e-3);
+
             const auto start = std::chrono::steady_clock::now();
-            gScene.step(Scalar(deltaTime));
+            int steps = 0;
+            while (accumulator >= fixedStep - epsilon && steps < gScene.maxSubSteps)
+            {
+                if (gHasVehicle)
+                {
+                    gVehicle.update(gScene, fixedStep);
+                }
+                gScene.subStep(fixedStep);
+                accumulator -= fixedStep;
+                ++steps;
+            }
+            gScene.accumulator = std::max(accumulator, Scalar(0));
+            gScene.lastSubStepCount = steps;
             const auto end = std::chrono::steady_clock::now();
             gStepMs = static_cast<float>(std::chrono::duration<double, std::milli>(end - start).count());
         }
@@ -1363,3 +1485,4 @@ int main(int argc, char** argv)
     }
     return 0;
 }
+

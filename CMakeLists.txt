@@ -50,6 +50,12 @@ add_library(cryo_engine STATIC
     engine/src/collision3/Shape3.cpp
     engine/src/dynamics/Joint.cpp
     engine/src/dynamics/Joint3.cpp
+    engine/src/world/Snapshot3.cpp
+    engine/src/modules/Ragdoll3.cpp
+    engine/src/modules/CharacterController3.cpp
+    engine/src/modules/RaycastVehicle3.cpp
+    engine/src/query/RayCast2.cpp
+    engine/src/query/RayCast3.cpp
     engine/src/solver/ContactSolver.cpp
     engine/src/solver/ContactSolver3.cpp
     engine/src/solver/JointSolver.cpp

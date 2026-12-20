@@ -49,6 +49,14 @@ public:
     static void sortPairs(std::vector<std::pair<ColliderId, ColliderId>>& pairs);
     void endPairs(std::vector<std::pair<ColliderId, ColliderId>>& pairs);
 
+    /// 查询接口（阶段八）：树只读，可以在任何时刻调，也可以在多个线程里同时调。
+    /// 输出的顺序是树的遍历顺序（稳定，但不按 distance 排），调用方自己决定要不要排。
+    void queryAabb(const Aabb3& box, std::vector<ColliderId>& out) const;
+
+    /// 射线候选：用胖盒做 slab 测试，广相阶段的误报由调用方做窄相剔除。
+    void queryRay(const Vec3& origin, const Vec3& direction, Scalar maxDistance,
+                  std::vector<ColliderId>& out) const;
+
     const Stats& stats() const { return m_stats; }
 
     /// 可选过滤器：返回 false 表示这一对不参与碰撞（关节相连的刚体走它）。

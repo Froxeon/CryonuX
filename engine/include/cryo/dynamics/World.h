@@ -76,6 +76,11 @@ public:
         slot.body.enableGyroscopic = def.enableGyroscopic;
         slot.body.friction = def.friction;
         slot.body.restitution = def.restitution;
+        slot.body.frictionRule = def.frictionRule;
+        slot.body.restitutionRule = def.restitutionRule;
+        slot.body.categoryBits = def.categoryBits;
+        slot.body.maskBits = def.maskBits;
+        slot.body.isSensor = def.isSensor;
         slot.body.awake = true;
         slot.body.sleepTime = T(0);
         slot.body.id = index;
@@ -111,6 +116,17 @@ public:
     {
         const Slot* slot = findSlot(handle);
         return slot != nullptr ? &slot->body : nullptr;
+    }
+
+    /// 槽位索引 → 带代际的句柄。槽位空着（或越界）返回无效句柄。
+    /// 序列化、查询回填这类"手里只有下标"的场合需要它。
+    BodyHandle handleAt(std::uint32_t slot) const
+    {
+        if (slot >= m_slots.size() || !m_slots[slot].alive)
+        {
+            return BodyHandle{};
+        }
+        return BodyHandle{slot, m_slots[slot].generation};
     }
 
     std::size_t bodyCount() const { return m_liveCount; }

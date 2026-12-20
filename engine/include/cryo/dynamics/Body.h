@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 
 #include "cryo/dynamics/MassData.h"
@@ -14,6 +15,38 @@ enum class BodyType : std::uint8_t
     Kinematic, ///< 由外部直接驱动速度和位置，不受力、不受重力
     Dynamic    ///< 完整动力学
 };
+
+/// 两个刚体材质参数的合成规则。默认 GeometricMean 与旧行为
+/// （mu = sqrt(muA·muB)、e = max）逐位一致，改规则不会悄悄改变已有模拟结果。
+enum class CombineRule : std::uint8_t
+{
+    GeometricMean, ///< sqrt(a·b)，摩擦默认
+    Average,       ///< (a + b) / 2
+    Minimum,       ///< min(a, b)
+    Maximum,       ///< max(a, b)，恢复系数默认
+    Multiply       ///< a * b
+};
+
+/// 合成两个材质标量。先看 A 的规则，A 没说（GeometricMean/Average 之外的默认态）就用 B 的，
+/// 两者都是默认规则时按参数各自的默认语义走。
+inline Scalar combineMaterial(Scalar a, Scalar b, CombineRule aRule, CombineRule bRule) noexcept
+{
+    const CombineRule rule = aRule != CombineRule::GeometricMean ? aRule : bRule;
+    switch (rule)
+    {
+    case CombineRule::Average:
+        return (a + b) * Scalar(0.5);
+    case CombineRule::Minimum:
+        return a < b ? a : b;
+    case CombineRule::Maximum:
+        return a > b ? a : b;
+    case CombineRule::Multiply:
+        return a * b;
+    case CombineRule::GeometricMean:
+    default:
+        return a > Scalar(0) && b > Scalar(0) ? std::sqrt(a * b) : Scalar(0);
+    }
+}
 
 /// 刚体。只放状态与累加器，不含任何形状信息——形状属于碰撞系统（阶段三）。
 template <int N, typename T = Scalar>
@@ -45,9 +78,19 @@ struct Body
     /// 角速度各分量互不影响，一根细长杆会绕同一个世界轴匀速转下去。
     bool enableGyroscopic{true};
 
-    /// 材质。求解器取两个刚体的几何平均：mu = sqrt(muA·muB)，e = max(eA, eB)。
+    /// 材质。合成规则见 CombineRule：默认 mu = sqrt(muA·muB)、e = max(eA, eB)。
     T friction{0.5};
     T restitution{0};
+    CombineRule frictionRule{CombineRule::GeometricMean};
+    CombineRule restitutionRule{CombineRule::Maximum};
+
+    /// 碰撞层。默认全层互相碰撞；mask 按位与，双方都要放行才生成接触。
+    std::uint32_t categoryBits{1u};
+    std::uint32_t maskBits{0xFFFFFFFFu};
+
+    /// 传感器：照常参与宽相与流形生成、照常派发接触事件，但求解器完全跳过它，
+    /// 不产生任何冲量。用于触发器 / 拾取体积。
+    bool isSensor{false};
 
     /// 休眠状态。awake = false 时积分器与求解器都跳过它；
     /// 唤醒由 SleepManager 与外部显式调用负责。
@@ -88,6 +131,11 @@ struct BodyDef
     bool enableGyroscopic{true};
     T friction{0.5};
     T restitution{0};
+    CombineRule frictionRule{CombineRule::GeometricMean};
+    CombineRule restitutionRule{CombineRule::Maximum};
+    std::uint32_t categoryBits{1u};
+    std::uint32_t maskBits{0xFFFFFFFFu};
+    bool isSensor{false};
 
     BodyDef& setType(BodyType value)
     {
@@ -136,6 +184,27 @@ struct BodyDef
     {
         friction = frictionValue;
         restitution = restitutionValue;
+        return *this;
+    }
+
+    /// 指定材质合成规则（默认 GeometricMean / Maximum）。
+    BodyDef& setCombineRules(CombineRule frictionValue, CombineRule restitutionValue)
+    {
+        frictionRule = frictionValue;
+        restitutionRule = restitutionValue;
+        return *this;
+    }
+
+    BodyDef& setCollisionLayer(std::uint32_t category, std::uint32_t mask)
+    {
+        categoryBits = category;
+        maskBits = mask;
+        return *this;
+    }
+
+    BodyDef& setSensor(bool value)
+    {
+        isSensor = value;
         return *this;
     }
 };

@@ -32,6 +32,9 @@ public:
     /// （CCD 在 World::forEachBody 里拿不到句柄的代际）。
     const Shape* shapeBySlot(std::uint32_t slot) const;
 
+    /// 按槽位取回带代际的句柄：查询层按槽位遍历刚体后要还原成句柄返回给上层。
+    BodyHandle handleBySlot(std::uint32_t slot) const;
+
     /// 同步变换 → 更新 AABB 与宽相 → 窄相 → 合并接触缓存。
     /// 每个固定子步调用一次。刚体已被销毁的形状会自动摘除。
     void update(const CollisionConfig& config = CollisionConfig{});

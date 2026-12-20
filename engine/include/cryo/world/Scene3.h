@@ -13,6 +13,7 @@
 #include "cryo/solver/ContactSolver3.h"
 #include "cryo/solver/JointSolver3.h"
 #include "cryo/solver/SleepManager.h"
+#include "cryo/world/ContactEvent.h"
 #include "cryo/world/Scene2.h"
 
 namespace cryo
@@ -126,6 +127,48 @@ public:
     /// 每步真正会被扫到的刚体数（流式剔除的静态几何不算）。
     int tickBodyCount() const { return static_cast<int>(m_tickBodies.size()); }
 
+    // ---------------- 查询（阶段八）：射线 / 重叠 ----------------
+
+    /// 一次射线命中的结果。distance 是沿射线方向的米数，point/normal 在局部坐标里。
+    struct RayHit3
+    {
+        BodyHandle body{};
+        Vec3 point{};
+        Vec3 normal{};
+        Scalar distance{0};
+    };
+
+    /// 最近命中：先走宽相树的射线候选，再逐个做形状级解析求交。
+    /// 等距时按 body id 升序取胜者，保证同一帧的查询结果可复现。
+    bool rayCast(const Vec3& origin, const Vec3& direction, Scalar maxDistance, RayHit3& hit) const;
+
+    /// 收集射线路径上的所有命中，按距离升序返回（穿透过去的穿透射线）。
+    std::vector<RayHit3> rayCastAll(const Vec3& origin, const Vec3& direction, Scalar maxDistance) const;
+
+    /// 与 AABB 重叠的体（紧包围盒判定，宽相树查询）。
+    std::vector<BodyHandle> overlapAabb(const Aabb3& box) const;
+
+    /// 与给定形状重叠的体：宽相出候选，再用窄相流形判定，所以不会漏也不会假报。
+    std::vector<BodyHandle> overlapShape(const Shape3& shape, const Transform3& transform) const;
+
+    // ---------------- 事件（阶段八）：接触生命周期 ----------------
+
+    /// 上一子步派发出来的接触事件。每个 innerStep 开头清空、结尾重填，
+    /// 顺序固定（Begin/Persist 按配对 key 升序在前，End 按配对 key 升序在后），
+    /// 因此事件序列与线程数无关。
+    const std::vector<ContactEvent3>& contactEvents() const { return m_contactEvents; }
+
+    // ---------------- 快照（阶段八）：二进制存档 ----------------
+
+    /// 把体表（类型/位姿/速度/质量/材质/层/标志/形状）与关节写进一段二进制。
+    /// 不含宽相树、流形缓存与流式块表——那些是可重建的运行期加速结构。
+    /// 布局是本构建内部格式（Scalar 按真实宽度写入），不跨 float/double 兼容。
+    void saveSnapshot(std::vector<std::uint8_t>& out) const;
+
+    /// 从快照重建场景。**只接受空场景**（体表为空），否则返回 false 且不动现状。
+    /// 体按槽位升序重建，所以槽位编号与存档时一致；代际从 1 重新开始。
+    bool loadSnapshot(const std::uint8_t* data, std::size_t size);
+
     Scalar fixedTimeStep{Scalar(1.0) / Scalar(120.0)};
     int maxSubSteps{8};
     SolverConfig solverConfig;
@@ -231,6 +274,10 @@ private:
         return (static_cast<std::uint64_t>(lower) << 32) | static_cast<std::uint64_t>(upper);
     }
 
+    /// 与上一子步的流形表做差分，产出 Begin/Persist/End 事件。两侧都按配对 key 有序，
+    /// 所以一次归并走完，O(n) 且顺序确定。
+    void computeContactEvents();
+
     void rebuildJointFilter();
     World3 m_world;
     std::vector<ShapeSlot> m_shapes; ///< 按 body 槽位索引排布
@@ -242,6 +289,8 @@ private:
     /// 上一帧的流形缓存（按配对键排序的扁平表）：预热来源。
     /// 用有序数组而不是 map——每步要重建几千条，map 每个节点的分配就是串行尾巴。
     std::vector<std::pair<std::uint64_t, Manifold3>> m_previousManifolds;
+    /// 本子步派发的事件（见 contactEvents()）。
+    std::vector<ContactEvent3> m_contactEvents;
     std::vector<std::pair<ColliderId, ColliderId>> m_pairs;
     /// 并行宽相的分段缓冲：每段写自己的，最后按段序归并再排一次
     std::vector<std::vector<std::pair<ColliderId, ColliderId>>> m_pairBuffers;

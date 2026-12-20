@@ -1,6 +1,9 @@
 #include "cryo/world/Scene2.h"
 
 #include <algorithm>
+
+#include "cryo/collision/NarrowPhase.h"
+#include "cryo/query/RayCast2.h"
 #include <cmath>
 
 namespace cryo
@@ -94,6 +97,65 @@ void Scene2::innerStep(Scalar h)
 
     m_world.clearForces();
     simulationTime += h;
+
+    // 9. 接触事件：与上一子步的流形表差分（必须在下一帧覆盖碰撞世界之前）
+    computeContactEvents();
+}
+
+void Scene2::computeContactEvents()
+{
+    m_contactEvents.clear();
+
+    m_sortedManifolds.clear();
+    m_sortedManifolds.reserve(m_collision.manifolds().size());
+    for (const Manifold& manifold : m_collision.manifolds())
+    {
+        m_sortedManifolds.emplace_back(manifold.key(), manifold);
+    }
+    std::sort(m_sortedManifolds.begin(), m_sortedManifolds.end(),
+              [](const std::pair<std::uint64_t, Manifold>& lhs, const std::pair<std::uint64_t, Manifold>& rhs) {
+                  return lhs.first < rhs.first;
+              });
+
+    auto makeEvent = [this](const Manifold& manifold, ContactPhase phase) {
+        ContactEvent2 event;
+        event.phase = phase;
+        event.bodyA = m_collision.handleBySlot(manifold.a.index);
+        event.bodyB = m_collision.handleBySlot(manifold.b.index);
+        event.normal = manifold.normal;
+        event.pointCount = phase == ContactPhase::End ? 0 : manifold.pointCount;
+        const Body2* bodyA = m_world.getBody(event.bodyA);
+        const Body2* bodyB = m_world.getBody(event.bodyB);
+        if (bodyA != nullptr && manifold.pointCount > 0)
+        {
+            event.point = bodyA->transform.transformPoint(manifold.points[0].localAnchorA);
+        }
+        event.sensor = (bodyA != nullptr && bodyA->isSensor) || (bodyB != nullptr && bodyB->isSensor);
+        m_contactEvents.push_back(event);
+    };
+
+    std::size_t previous = 0;
+    const std::size_t previousCount = m_previousManifolds.size();
+    for (const std::pair<std::uint64_t, Manifold>& current : m_sortedManifolds)
+    {
+        while (previous < previousCount && m_previousManifolds[previous].first < current.first)
+        {
+            makeEvent(m_previousManifolds[previous].second, ContactPhase::End);
+            ++previous;
+        }
+        const bool persist = previous < previousCount && m_previousManifolds[previous].first == current.first;
+        if (persist)
+        {
+            ++previous;
+        }
+        makeEvent(current.second, persist ? ContactPhase::Persist : ContactPhase::Begin);
+    }
+    for (; previous < previousCount; ++previous)
+    {
+        makeEvent(m_previousManifolds[previous].second, ContactPhase::End);
+    }
+
+    m_sortedManifolds.swap(m_previousManifolds);
 }
 
 int Scene2::computeCcdSubSteps(Scalar h) const
@@ -211,6 +273,112 @@ int Scene2::contactPointCount() const
         count += manifold.pointCount;
     }
     return count;
+}
+
+namespace
+{
+
+bool rayHitLess2(const Scene2::RayHit2& lhs, const Scene2::RayHit2& rhs)
+{
+    if (lhs.distance != rhs.distance)
+    {
+        return lhs.distance < rhs.distance;
+    }
+    return lhs.body.index < rhs.body.index;
+}
+
+} // namespace
+
+std::vector<Scene2::RayHit2> Scene2::rayCastAll(const Vec2& origin, const Vec2& direction, Scalar maxDistance) const
+{
+    std::vector<RayHit2> hits;
+    const Scalar directionLength = length(direction);
+    if (directionLength <= kEpsilon || maxDistance <= Scalar(0))
+    {
+        return hits;
+    }
+    const Vec2 unit = direction * (Scalar(1) / directionLength);
+
+    // 2D 宽相还是 SAP：没有树可以剪枝，这里直接线性扫形状表。
+    // 2D 场景的体量（几百个）下这比维护一棵树划算；等 2D 也上树再换。
+    const Ray2 ray = Ray2::fromOriginDirection(origin, unit, maxDistance);
+    m_world.forEachBody([&](const Body2& body) {
+        const Shape* shape = m_collision.shapeBySlot(body.id);
+        if (shape == nullptr || !shape->isValid())
+        {
+            return;
+        }
+        ShapeRayHit2 shapeHit;
+        if (!rayCastShape2(*shape, body.transform, ray, shapeHit))
+        {
+            return;
+        }
+        RayHit2 hit;
+        hit.body = m_collision.handleBySlot(body.id);
+        hit.point = shapeHit.point;
+        hit.normal = shapeHit.normal;
+        hit.distance = shapeHit.distance;
+        hits.push_back(hit);
+    });
+
+    std::sort(hits.begin(), hits.end(), rayHitLess2);
+    return hits;
+}
+
+bool Scene2::rayCast(const Vec2& origin, const Vec2& direction, Scalar maxDistance, RayHit2& hit) const
+{
+    const std::vector<RayHit2> hits = rayCastAll(origin, direction, maxDistance);
+    if (hits.empty())
+    {
+        return false;
+    }
+    hit = hits.front();
+    return true;
+}
+
+std::vector<BodyHandle> Scene2::overlapAabb(const Aabb2& box) const
+{
+    std::vector<BodyHandle> bodies;
+    m_world.forEachBody([&](const Body2& body) {
+        const Shape* shape = m_collision.shapeBySlot(body.id);
+        if (shape == nullptr || !shape->isValid())
+        {
+            return;
+        }
+        const Aabb2 aabb = computeAabb(*shape, body.transform);
+        if (aabb.overlaps(box))
+        {
+            bodies.push_back(m_collision.handleBySlot(body.id));
+        }
+    });
+    return bodies;
+}
+
+std::vector<BodyHandle> Scene2::overlapShape(const Shape& shape, const Transform2& transform) const
+{
+    const Aabb2 box = computeAabb(shape, transform);
+    std::vector<BodyHandle> bodies;
+    m_world.forEachBody([&](const Body2& body) {
+        const Shape* otherShape = m_collision.shapeBySlot(body.id);
+        if (otherShape == nullptr || !otherShape->isValid())
+        {
+            return;
+        }
+        const Aabb2 otherBox = computeAabb(*otherShape, body.transform);
+        if (!otherBox.overlaps(box))
+        {
+            return;
+        }
+        CollisionConfig config;
+        config.margin = Scalar(0);
+        Manifold manifold;
+        if (collide(ColliderId{}, shape, transform, ColliderId{body.id, 0}, *otherShape, body.transform, manifold,
+                    config))
+        {
+            bodies.push_back(m_collision.handleBySlot(body.id));
+        }
+    });
+    return bodies;
 }
 
 } // namespace cryo
