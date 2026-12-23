@@ -761,7 +761,14 @@ void Scene3::innerStep(Scalar h)
             }
         });
     }
-    m_solver.reportIterationCounts(velocityIterations, positionIterations);
+    // 上报"实际跑过的迭代次数"而不是配置里的基数：塔越高，按高度加码的岛会跑更多轮，
+    // 统计里只写 10 会让人误以为瓶颈在别处（性能预算排查时要的就是这个数）。
+    int effectiveVelocityIterations = velocityIterations;
+    for (int island = 0; island < m_solver.islandCount(); ++island)
+    {
+        effectiveVelocityIterations = std::max(effectiveVelocityIterations, m_solver.islandBudget(island));
+    }
+    m_solver.reportIterationCounts(effectiveVelocityIterations, positionIterations);
 
     // 位置修正改过姿态，世界惯量张量要重算，否则下一步的有效质量是错的
     forEachTickBody([&](Body3& body) { updateWorldInertia(body); }, kIntegrateParallelThreshold);

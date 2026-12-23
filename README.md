@@ -1,2 +1,252 @@
-# CryonuX
-CryonuX Physic Engine
+# Cryonux
+
+C++20 刚体物理引擎，同时支持 2D 与 3D，零第三方依赖。
+
+不做两套引擎，而是**一套数值内核 + 维度特化**：数学层按维度参数化（`Vec<N>`、`Mat<N>`、`Rotation<N>`、`Angular<N>`、`Inertia<N>`、`Transform<N>`、`Body<N>`），
+动力学、约束求解、建岛与并行在两种维度上共用同一套算法骨架，只在"零件"上按 `N` 分支——2D 用 `BroadPhase` / `collide` / `ContactSolver` / `Scene2`，
+3D 用 `BroadPhase3` / `collide3` / `ContactSolver3` / `Scene3`。
+
+当前版本 `0.1.0`，标量类型可编译期切换 `float`（默认）/ `double`。
+
+## 四项硬指标
+
+| 指标 | 含义 | 落地方式 |
+|---|---|---|
+| 稳定性 | 深塔、堆叠、关节链不抖不塌 | 块接触求解（多行同时求解）、按岛深度加码迭代、位置修正与速度迭代交替、休眠按关节建岛 |
+| 确定性 | 固定步长、同输入、同线程数下逐位一致 | 全网唯一的浮点累加顺序（岛内串行、岛间并行，结果与线程数无关）、确定性哈希用例、fuzz 护栏 |
+| 可观测性 | 性能与状态可读 | `Profiler`（11 段纯头、零分配）+ `SceneStats` 快照 + `Scene2/Scene3::stats()` 报表 |
+| 性能预算 | 场景级耗时不得越线 | `cryo_scenebench --budget` 作为 CTest 用例（`-L perf`），越线即失败 |
+
+## 快速开始
+
+```powershell
+cmake -S . -B build\vs2026 --preset vs2026
+cmake --build build\vs2026 --config RelWithDebInfo --parallel
+
+# 单元测试（257 条）
+.\build\vs2026\tests\RelWithDebInfo\cryo_tests.exe
+
+# 场景基准 + 预算判定
+.\build\vs2026\benchmarks\RelWithDebInfo\cryo_scenebench.exe --budget --profile
+```
+
+也可以直接用 CMake Presets：`vs2026`（多配置，推荐）、`ninja-debug`、`ninja-release`、`ninja-double`（标量切 double 做精度回归）。
+
+### 最小 3D 示例
+
+```cpp
+#include <cryo/cryonux.h>
+
+using namespace cryo;
+
+int main()
+{
+    Scene3 scene;
+    scene.setThreadCount(4);
+
+    const Shape3 groundShape = Shape3::makeBox(Vec3(Scalar(8), Scalar(0.5), Scalar(8)));
+    BodyDef3 ground;
+    ground.setType(BodyType::Static).setPosition(Vec3(Scalar(0), Scalar(-0.5), Scalar(0)));
+    const BodyHandle floorHandle = scene.createBody(ground);
+    scene.setShape(floorHandle, groundShape);
+
+    const Shape3 boxShape = Shape3::makeBox(Scalar(0.5), Scalar(0.5), Scalar(0.5));
+    BodyDef3 box;
+    box.setType(BodyType::Dynamic)
+        .setPosition(Vec3(Scalar(0), Scalar(1.2), Scalar(0)))
+        .setMassData(computeMass(boxShape, Scalar(400)))
+        .setMaterial(Scalar(0.6), Scalar(0));
+    const BodyHandle boxHandle = scene.createBody(box);
+    scene.setShape(boxHandle, boxShape);
+
+    for (int i = 0; i < 600; ++i)
+    {
+        scene.step(Scalar(1.0) / Scalar(60));
+    }
+}
+```
+
+### 最小 2D 示例
+
+```cpp
+#include <cryo/cryonux.h>
+
+using namespace cryo;
+
+int main()
+{
+    Scene2 scene;
+
+    const Shape groundShape = Shape::makeBox(Scalar(8), Scalar(0.5));
+    BodyDef2 ground;
+    ground.setType(BodyType::Static).setPosition(Vec2(Scalar(0), Scalar(-0.5)));
+    const BodyHandle floorHandle = scene.createBody(ground);
+    scene.setShape(floorHandle, groundShape);
+
+    const Shape boxShape = Shape::makeBox(Scalar(0.5), Scalar(0.5));
+    BodyDef2 box;
+    box.setType(BodyType::Dynamic)
+        .setPosition(Vec2(Scalar(0), Scalar(1.2)))
+        .setMassData(boxMassData2D(Scalar(1), Scalar(1), Scalar(400)))
+        .setMaterial(Scalar(0.6), Scalar(0));
+    const BodyHandle boxHandle = scene.createBody(box);
+    scene.setShape(boxHandle, boxShape);
+
+    for (int i = 0; i < 600; ++i)
+    {
+        scene.step(Scalar(1.0) / Scalar(60));
+    }
+}
+```
+
+`step(h)` 接真实帧时间，内部按固定子步长切分（默认 120 Hz），所以物理结果不受帧率影响；需要逐子步手动驱动时用 `subStep(h)`。
+
+## 分层
+
+| 层 | 目录 | 内容 |
+|---|---|---|
+| 核心 | `engine/include/cryo/core` | 标量、基础类型、线程池、性能计数器、版本 |
+| 数学 | `cryo/math` | 向量、矩阵、四元数、旋转（2D 是角度、3D 是四元数）、变换、AABB |
+| 碰撞 | `cryo/collision`、`cryo/collision3` | 形状、宽相（2D X 轴扫描剪枝 SAP / 3D 动态 AABB 树 + 静态块流式）、窄相（2D 分离轴 / 3D GJK + EPA）、流形与接触缓存 |
+| 动力学 | `cryo/dynamics` | 刚体、质量属性、积分器、2D/3D 关节 |
+| 求解器 | `cryo/solver` | 接触求解（块求解 + 按岛深度加码）、关节求解、建岛与睡眠管理 |
+| 世界 | `cryo/world` | `Scene2` / `Scene3`、接触事件、传感器、碰撞层、快照、统计 |
+| 查询 | `cryo/query` | 射线、形状查询 |
+| 高层组件 | `cryo/modules` | 2D：链条、角色控制器、车辆；3D：布娃娃、角色控制器、射线车轮车辆 |
+
+对外只需 `#include <cryo/cryonux.h>`。
+
+## 2D / 3D 共用什么、特化什么
+
+同一份模板代码，靠 `N` 选类型：
+
+```cpp
+template <int N, typename T> struct Body;          // Body<2> / Body<3>
+template <int N, typename T> struct Angular;       // 2D：标量；3D：Vec3
+template <int N, typename T> struct Rotation;      // 2D：角度；3D：四元数
+template <int N, typename T> struct Inertia;       // 2D：标量；3D：矩阵（更新世界惯量）
+```
+
+需要按维度分岔的地方全部集中在数学层与碰撞层，上层（积分、建岛、求解顺序、并行派发）只写一次。
+`Scene3` 的驱动顺序刻意与 `Scene2` 完全一致：
+
+```
+检测（基于上一步位置）→ 唤醒 → 重力/阻尼 → (接触‖关节) 交替速度迭代
+→ 位置积分 → (接触‖关节) 交替位置修正 → 休眠
+```
+
+这样 2D 上验证过的每一条"顺序理由"都能直接平移到 3D，也是两条线能共用一个测试框架的原因。
+
+## 确定性
+
+- 每个岛内部严格串行、岛与岛之间并行，浮点累加顺序只取决于岛的划分，不取决于线程调度，所以 `setThreadCount(1/2/4/8)` 的结果逐位相同。
+- `tests/determinism` 用状态哈希在多种场景（堆叠、关节、CCD、传感器）上比对单线程与多线程的最终状态。
+- 固定步长 + 固定子步切分，同输入同输出，可直接用于录像回放与快照对比。
+- `tests/fuzz` 对退化几何（超大速度、深穿透、零面积多边形、共面接触）做随机轰炸，要求不崩、不出 NaN、不产生非法几何。
+
+## 快照
+
+`Scene2` / `Scene3` 都支持二进制快照：
+
+```cpp
+std::vector<std::uint8_t> blob;
+scene3.saveSnapshot(blob);          // 体、形状、关节、层、传感器、速度全部写入
+scene3.loadSnapshot(blob.data(), blob.size());   // 读回后仿真逐位继续
+```
+
+2D 快照保留多边形顶点表原样（不做质心平移），因此 float 末位也不会漂移。
+
+## 测试与基准
+
+```powershell
+# 四个配置全部为 257 条用例
+.\build\vs2026\tests\RelWithDebInfo\cryo_tests.exe
+.\build\vs2026\tests\Debug\cryo_tests.exe
+.\build\gcc_tests.exe            # GCC float
+.\build\gcc_tests_double.exe     # GCC double
+
+# 性能预算（RelWithDebInfo 才登记）
+ctest -C RelWithDebInfo -L perf --output-on-failure
+```
+
+场景基准覆盖五个典型负载，预算按"120 Hz 子步的单步耗时"计，实测约 2.5 倍留余量，double 再放宽 1.6 倍：
+
+| 场景 | 体数 | 接触点 | 实际速度迭代 | 实测 ms/子步 | 预算 |
+|---|---|---|---|---|---|
+| `stack3d_4x4x12` | 193 | 788 | 30 | 4.07 | 10.00 |
+| `mixed3d_48` | 49 | 116 | 10 | 0.31 | 0.50 |
+| `joints3d_24x2` | 49 | 49 | 10 | 0.12 | 0.30 |
+| `stack2d_20x10` | 201 | 403 | 10 | 0.32 | 0.60 |
+| `bridge2d_120` | 123 | 0 | 10 | 0.08 | 0.25 |
+
+`stack3d` 的 30 次迭代不是常数，而是按塔高加码的结果：岛越深，接触迭代越多次，用稳定性换时间。`--profile` 会打印 11 个阶段的耗时占比
+（该场景下 `solve_vel` 约占 85%，与 788 接触点 × 30 轮的规模相符），阶段归因先看它，再决定优化方向。
+
+## 沙盒
+
+两个交互式沙盒，只用 Win32 GDI 画，不依赖任何第三方库：
+
+```powershell
+.\build\vs2026\apps\RelWithDebInfo\cryo_sandbox3d.exe
+.\build\vs2026\apps\RelWithDebInfo\cryo_sandbox2d.exe
+```
+
+3D 沙盒操作：
+
+| 操作 | 作用 |
+|---|---|
+| 左键拖动 / 中键拖动 / 滚轮 | 环绕 / 平移 / 缩放 |
+| 空格 | 在光标处丢一批方块 |
+| `1` `2` `3` | 切换生成形状（盒 / 球 / 胶囊） |
+| `[` `]` | 调生成尺寸 |
+| `P` / `N` | 暂停 / 单步 |
+| `G` / `E` / `C` / `R` | 关重力 / 爆炸 / 清空动态体 / 重置场景 |
+| `T` / `V` | 生成布娃娃 / 生成车辆 |
+| `F11` / `H` / `Esc` | 全屏 / 帮助 / 退出 |
+
+`--shot <路径> --seconds N --camera "yaw,pitch,distance" --demo ragdoll|vehicle|both [--stats]` 可离屏出图，用于无窗口截图与回归对比。
+
+## 安装与使用方
+
+```powershell
+cmake --install build\vs2026 --config RelWithDebInfo --prefix build\stage
+```
+
+```cmake
+find_package(Cryonux 0.1 CONFIG REQUIRED)
+target_link_libraries(app PRIVATE cryo::engine)
+```
+
+`cmake/package-test/` 是一个使用方冒烟工程：只 `find_package` + 只 include 伞形头，跑 2D/3D 各 120 帧并打印接触数。
+标量类型随包传递（`Cryonux_SCALAR_TYPE`），double 安装出来的包，使用方拿到的就是 double。
+
+## 目录结构
+
+```
+engine/include/cryo/      公开头文件（core / math / collision / collision3 / dynamics / solver / world / query / modules）
+engine/src/               实现
+apps/sandbox2d|sandbox3d  交互式沙盒
+apps/collision_lab        碰撞调试实验室（逐对几何可视化）
+apps/solver_lab           求解器实验室（收敛过程可视化）
+tests/                    单元测试（257 条）
+benchmarks/               场景基准与性能预算
+cmake/                    警示选项、包配置、使用方冒烟工程
+```
+
+## 路线图
+
+| 阶段 | 内容 | 状态 |
+|---|---|---|
+| 一 | 数学内核：标量、向量、矩阵、四元数、旋转、变换、AABB | 完成 |
+| 二 | 2D 动力学与碰撞：刚体、质量属性、宽相窄相、接触求解、`Scene2` | 完成 |
+| 三 | 2D 关节、CCD、完整管线：距离/旋转/棱柱/焊接/滑轮、连续碰撞 | 完成 |
+| 四 | 3D 形状、GJK + EPA、三维流形 | 完成 |
+| 五 | 3D 接触求解器、`BroadPhase3`、`Scene3`、3D 关节 | 完成 |
+| 六 | 3D 可交互沙盒与调试可视化 | 完成 |
+| 七 | 稳定性与并行：块求解、按岛深度加码、活动集、世界级并行、削减串行段 | 完成 |
+| 八 | 查询、接触事件、传感器、碰撞层、快照、2D/3D 高层组件 | 完成 |
+| 九 | 工程化：确定性护栏、可观测性、安装导出与 CI、2D 补齐、性能预算、文档 | 完成 |
+
+## 许可
+
+MIT，见 `LICENSE`。
