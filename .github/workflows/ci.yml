@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  msvc:
+    name: MSVC ${{ matrix.config }} (float)
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        config: [Debug, RelWithDebInfo]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DCRYO_WARNINGS_AS_ERRORS=ON
+
+      - name: Build
+        run: cmake --build build --config ${{ matrix.config }} --parallel
+
+      - name: Test
+        run: ctest --test-dir build -C ${{ matrix.config }} --output-on-failure
+
+  gcc:
+    name: GCC RelWithDebInfo (${{ matrix.scalar }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - scalar: float
+            define: ""
+          - scalar: double
+            define: "-DCRYO_DOUBLE_PRECISION=ON"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          -DCRYO_WARNINGS_AS_ERRORS=ON
+          ${{ matrix.define }}
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+  package:
+    name: Install and consume package
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure engine
+        run: >
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+          -DCRYO_BUILD_TESTS=OFF -DCRYO_BUILD_BENCHMARKS=OFF -DCRYO_BUILD_APPS=OFF
+
+      - name: Build engine
+        run: cmake --build build --config RelWithDebInfo --parallel
+
+      - name: Install to staging prefix
+        run: cmake --install build --config RelWithDebInfo --prefix "${{ github.workspace }}/stage"
+
+      - name: Configure consumer
+        run: >
+          cmake -S cmake/package-test -B pkgbuild
+          -G "Visual Studio 17 2022" -A x64
+          -DCMAKE_PREFIX_PATH="${{ github.workspace }}/stage"
+
+      - name: Build consumer
+        run: cmake --build pkgbuild --config RelWithDebInfo --parallel
+
+      - name: Run consumer
+        run: ./pkgbuild/RelWithDebInfo/package_smoke.exe

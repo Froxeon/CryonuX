@@ -1,6 +1,7 @@
 #include "cryo/world/Scene3.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 
@@ -278,6 +279,7 @@ void Scene3::updateBroadphaseBounds()
 
 void Scene3::updateCollision()
 {
+    std::uint64_t mark = m_profiler.begin();
     updateBroadphaseBounds();
 
     // 宽相配对：树只读，活代理表可以切段并行查询。各段写各自的缓冲，
@@ -315,6 +317,9 @@ void Scene3::updateCollision()
     BroadPhase3::sortPairs(m_pairs);
     m_broadphase.endPairs(m_pairs);
     m_lastPairCount = static_cast<int>(m_pairs.size());
+    m_profiler.end(ProfileStage::Broadphase, mark);
+
+    mark = m_profiler.begin();
     m_manifolds.clear();
     const int pairCount = static_cast<int>(m_pairs.size());
     m_narrowResults.resize(m_pairs.size());
@@ -339,6 +344,7 @@ void Scene3::updateCollision()
             m_manifolds.push_back(m_narrowResults[static_cast<std::size_t>(i)]);
         }
     }
+    m_profiler.end(ProfileStage::Narrowphase, mark);
 }
 
 void Scene3::collideRange(int begin, int end)
@@ -601,6 +607,8 @@ int Scene3::computeCcdSubSteps(Scalar h) const
 
 void Scene3::subStep(Scalar h)
 {
+    const auto stepStart = std::chrono::steady_clock::now();
+
     // CCD 估算也要走活动集，所以活动集要在它之前备好（平常这里只是判一个标志）。
     if (m_tickDirty)
     {
@@ -612,18 +620,26 @@ void Scene3::subStep(Scalar h)
     if (ccdSteps <= 1)
     {
         innerStep(h);
-        return;
+    }
+    else
+    {
+        const Scalar slice = h / Scalar(ccdSteps);
+        for (int i = 0; i < ccdSteps; ++i)
+        {
+            innerStep(slice);
+        }
     }
 
-    const Scalar slice = h / Scalar(ccdSteps);
-    for (int i = 0; i < ccdSteps; ++i)
-    {
-        innerStep(slice);
-    }
+    // 直接手驱 subStep 的调用方（沙盒等）不经过 step()，这里自己补上耗时与步数
+    lastSubStepCount = 1;
+    m_stats.frameMilliseconds =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - stepStart).count() * 1e-6;
 }
 
 void Scene3::innerStep(Scalar h)
 {
+    std::uint64_t mark = m_profiler.begin();
+
     // 0. 大世界维护：先把焦点体的局部坐标收回来，再决定哪些静态块参与这一步
     if (enableAutoRebase && rebaseFocusBody.isValid())
     {
@@ -652,23 +668,31 @@ void Scene3::innerStep(Scalar h)
     {
         rebuildTickSet();
     }
+    m_profiler.end(ProfileStage::Streaming, mark);
 
     // 1. 用上一步的位姿做检测
+    mark = m_profiler.begin();
     updateCollision();
+    m_profiler.end(ProfileStage::Collision, mark);
 
     // 2. 活动体碰到睡眠体、或与活动体关节相连，先叫醒
+    mark = m_profiler.begin();
     if (enableSleeping)
     {
         wakeTouching();
     }
+    m_profiler.end(ProfileStage::Wake, mark);
 
     // 3. 重力与阻尼
+    mark = m_profiler.begin();
     forEachTickBody([&](Body3& body) { integrateVelocities(body, m_world.gravity, h); },
                     kIntegrateParallelThreshold);
+    m_profiler.end(ProfileStage::IntegrateVelocities, mark);
 
     // 4. 建约束（含冲量预热）。关节连接先交给接触求解器：
     //    接触只看得见接触，不告诉它关节还连着谁的话，"只靠关节挂在空中的体"
     //    （摆、布娃娃）根本不会有岛，也就无从调度。
+    mark = m_profiler.begin();
     m_islandLinks.clear();
     m_jointSet.forEach([this](Joint3& joint) {
         Body3* bodyA = m_world.getBody(joint.bodyA);
@@ -693,6 +717,9 @@ void Scene3::innerStep(Scalar h)
     {
         m_islandExtraWork[static_cast<std::size_t>(island)] = m_jointSolver.islandRows(island);
     }
+    m_profiler.end(ProfileStage::Prepare, mark);
+
+    mark = m_profiler.begin();
     m_solver.parallelForIslands(m_islandExtraWork, [&](int begin, int end) {
         for (int island = begin; island < end; ++island)
         {
@@ -709,13 +736,18 @@ void Scene3::innerStep(Scalar h)
     });
     m_solver.writeBackImpulses();
     m_jointSolver.writeBackImpulses();
+    m_profiler.end(ProfileStage::SolveVelocity, mark);
 
     // 6. 用求解后的速度推进位姿
+    mark = m_profiler.begin();
     forEachTickBody([&](Body3& body) { integrateTransform(body, h); }, kIntegrateParallelThreshold);
 
     // 7. 位置修正：直接改位姿，不动速度。和第 5 步同理按岛推进到收敛，
     //    用速度推进位姿是全局操作，必须夹在两次派发中间，所以这里省不掉一次同步。
     const int positionIterations = std::max(solverConfig.positionIterations, 0);
+    m_profiler.end(ProfileStage::IntegratePositions, mark);
+
+    mark = m_profiler.begin();
     if (positionIterations > 0)
     {
         m_solver.parallelForIslands(m_islandExtraWork, [&](int begin, int end) {
@@ -733,17 +765,21 @@ void Scene3::innerStep(Scalar h)
 
     // 位置修正改过姿态，世界惯量张量要重算，否则下一步的有效质量是错的
     forEachTickBody([&](Body3& body) { updateWorldInertia(body); }, kIntegrateParallelThreshold);
+    m_profiler.end(ProfileStage::SolvePosition, mark);
 
     // 8. 整岛休眠
+    mark = m_profiler.begin();
     if (enableSleeping)
     {
         updateSleep(h);
     }
+    m_profiler.end(ProfileStage::Sleep, mark);
 
     forEachTickBody([&](Body3& body) { clearAccumulators(body); }, kIntegrateParallelThreshold);
     simulationTime += h;
 
     // 9. 与上一帧流形做差分，产出本子步的接触事件（要在覆盖缓存之前）。
+    mark = m_profiler.begin();
     computeContactEvents();
 
     // 10. 缓存本帧流形，作为下一帧的预热来源。
@@ -758,6 +794,7 @@ void Scene3::innerStep(Scalar h)
               [](const std::pair<std::uint64_t, Manifold3>& lhs, const std::pair<std::uint64_t, Manifold3>& rhs) {
                   return lhs.first < rhs.first;
               });
+    m_profiler.end(ProfileStage::Events, mark);
 }
 
 void Scene3::computeContactEvents()
@@ -828,6 +865,8 @@ void Scene3::step(Scalar realTimeStep)
         return;
     }
 
+    const auto frameStart = std::chrono::steady_clock::now();
+
     accumulator += realTimeStep;
 
     const Scalar maxTime = Scalar(maxSubSteps) * fixedTimeStep;
@@ -851,6 +890,81 @@ void Scene3::step(Scalar realTimeStep)
         accumulator = Scalar(0);
     }
     lastSubStepCount = count;
+
+    refreshStats();
+    const auto frameEnd = std::chrono::steady_clock::now();
+    m_stats.frameMilliseconds =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(frameEnd - frameStart).count() * 1e-6;
+}
+
+void Scene3::refreshStats()
+{
+    SceneStats stats;
+    stats.bodies = static_cast<int>(m_world.bodyCount());
+    stats.joints = static_cast<int>(m_jointSet.liveCount());
+    m_world.forEachBody([&stats](Body3& body) {
+        if (body.isDynamic())
+        {
+            ++stats.dynamicBodies;
+            if (body.awake)
+            {
+                ++stats.awakeBodies;
+            }
+        }
+    });
+
+    stats.broadphaseProxies = m_broadphase.liveProxyCount();
+    stats.pairs = m_lastPairCount;
+    stats.manifolds = static_cast<int>(m_manifolds.size());
+    int contactPoints = 0;
+    for (const Manifold3& manifold : m_manifolds)
+    {
+        contactPoints += manifold.pointCount;
+    }
+    stats.contactPoints = contactPoints;
+
+    const ContactSolver3::Stats& solverStats = m_solver.stats();
+    stats.islands = m_solver.islandCount();
+    stats.solverRows = solverStats.constraints;
+    stats.jointRows = m_jointSolver.stats().rows;
+    stats.velocityIterations = solverStats.velocityIterations;
+    stats.positionIterations = solverStats.positionIterations;
+    stats.maxIslandDepth = solverStats.maxIslandDepth;
+    stats.maxPenetration = solverStats.maxPenetration;
+    stats.totalNormalImpulse = solverStats.totalNormalImpulse;
+
+    stats.subSteps = lastSubStepCount;
+    stats.ccdSubSteps = lastCcdSubSteps;
+
+    for (const ContactEvent3& event : m_contactEvents)
+    {
+        switch (event.phase)
+        {
+            case ContactPhase::Begin:
+                ++stats.beginEvents;
+                break;
+            case ContactPhase::Persist:
+                ++stats.persistEvents;
+                break;
+            case ContactPhase::End:
+                ++stats.endEvents;
+                break;
+        }
+        if (event.sensor)
+        {
+            ++stats.sensorEvents;
+        }
+    }
+
+    stats.tickBodies = static_cast<int>(m_tickBodies.size());
+    stats.chunks = static_cast<int>(m_staticChunks.size());
+    stats.activeChunks = static_cast<int>(m_activeChunks.size());
+    stats.streamedOutBodies = m_streamedOutCount;
+    stats.simulatedMilliseconds = static_cast<double>(lastSubStepCount) * static_cast<double>(fixedTimeStep) * 1000.0;
+    // 帧耗时由驱动方（step 或直接 subStep）写入，快照重建时不能把它清掉
+    stats.frameMilliseconds = m_stats.frameMilliseconds;
+
+    m_stats = stats;
 }
 
 int Scene3::awakeBodyCount()

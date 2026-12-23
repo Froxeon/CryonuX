@@ -1,5 +1,6 @@
 #include "ContactInternal.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <utility>
@@ -17,6 +18,11 @@ namespace
 {
 
 constexpr int kMaxEpaIterations = 64;
+
+/// 凸包规模上限。正常迭代下面数就只有几十个，撞到上限说明已经退化，
+/// 这时候宁可返回当前最近面也不能让面数发散。
+constexpr int kMaxEpaFaces = 1024;
+constexpr int kMaxEpaVertices = 256;
 
 Vec3 capsuleAxis(const Capsule3& capsule, const Transform3& transform)
 {
@@ -265,8 +271,21 @@ EpaResult runEpa(const Shape3& shapeA, const Transform3& ta, const Shape3& shape
             return result;
         }
 
-        std::vector<std::pair<int, int>> edges;
+        // 轮廓按"无向边"计数：一条边被两个可见面共用就抵消，只剩一次的才是轮廓。
+        // 不能写成"有向边反向配对"——buildFace 为了把法线朝外会交换 b/c，
+        // 朝向一旦不一致反向边就配不上，轮廓边只增不减、面数指数发散（深穿透时必现）。
+        struct EdgeRef
+        {
+            int low{0};
+            int high{0};
+            int from{0};
+            int to{0};
+        };
+
+        std::vector<EdgeRef> horizon;
         std::vector<EpaFace> kept;
+        horizon.reserve(faces.size() * 3);
+        kept.reserve(faces.size());
         for (const EpaFace& face : faces)
         {
             if (dot(face.normal, supportPoint - vertices[face.a]) > Scalar(1e-6))
@@ -274,20 +293,12 @@ EpaResult runEpa(const Shape3& shapeA, const Transform3& ta, const Shape3& shape
                 const std::pair<int, int> faceEdges[3] = {{face.a, face.b}, {face.b, face.c}, {face.c, face.a}};
                 for (const auto& edge : faceEdges)
                 {
-                    bool removed = false;
-                    for (std::size_t i = 0; i < edges.size(); ++i)
-                    {
-                        if (edges[i].first == edge.second && edges[i].second == edge.first)
-                        {
-                            edges.erase(edges.begin() + static_cast<std::ptrdiff_t>(i));
-                            removed = true;
-                            break;
-                        }
-                    }
-                    if (!removed)
-                    {
-                        edges.push_back(edge);
-                    }
+                    EdgeRef reference;
+                    reference.low = std::min(edge.first, edge.second);
+                    reference.high = std::max(edge.first, edge.second);
+                    reference.from = edge.first;
+                    reference.to = edge.second;
+                    horizon.push_back(reference);
                 }
             }
             else
@@ -296,7 +307,51 @@ EpaResult runEpa(const Shape3& shapeA, const Transform3& ta, const Shape3& shape
             }
         }
 
-        if (edges.empty())
+        if (horizon.empty())
+        {
+            result.valid = true;
+            result.depth = nearestOffset;
+            result.normal = direction;
+            return result;
+        }
+
+        std::sort(horizon.begin(), horizon.end(), [](const EdgeRef& lhs, const EdgeRef& rhs) {
+            if (lhs.low != rhs.low)
+            {
+                return lhs.low < rhs.low;
+            }
+            return lhs.high < rhs.high;
+        });
+
+        std::vector<EdgeRef> silhouette;
+        for (std::size_t begin = 0; begin < horizon.size();)
+        {
+            std::size_t end = begin + 1;
+            while (end < horizon.size() && horizon[end].low == horizon[begin].low &&
+                   horizon[end].high == horizon[begin].high)
+            {
+                ++end;
+            }
+            if (end - begin == 1)
+            {
+                silhouette.push_back(horizon[begin]);
+            }
+            begin = end;
+        }
+
+        // 支撑点不再是新顶点，说明凸包已经长不动了，再迭代只会造退化面
+        bool duplicate = false;
+        for (const Vec3& vertex : vertices)
+        {
+            if (lengthSquared(supportPoint - vertex) <= kEpsilon * kEpsilon)
+            {
+                duplicate = true;
+                break;
+            }
+        }
+
+        if (silhouette.empty() || duplicate || static_cast<int>(vertices.size()) >= kMaxEpaVertices ||
+            static_cast<int>(kept.size() + silhouette.size()) > kMaxEpaFaces)
         {
             result.valid = true;
             result.depth = nearestOffset;
@@ -306,11 +361,11 @@ EpaResult runEpa(const Shape3& shapeA, const Transform3& ta, const Shape3& shape
 
         vertices.push_back(supportPoint);
         const int newIndex = static_cast<int>(vertices.size()) - 1;
-        for (const auto& edge : edges)
+        for (const EdgeRef& edge : silhouette)
         {
             EpaFace face;
-            face.a = edge.first;
-            face.b = edge.second;
+            face.a = edge.from;
+            face.b = edge.to;
             face.c = newIndex;
             buildFace(face, vertices);
             kept.push_back(face);

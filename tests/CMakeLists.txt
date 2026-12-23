@@ -25,7 +25,14 @@ add_executable(cryo_tests
     events/Events2Tests.cpp
     events/Events3Tests.cpp
     snapshot/Snapshot3Tests.cpp
+    snapshot/Snapshot2Tests.cpp
     modules/Modules3Tests.cpp
+    modules/Modules2Tests.cpp
+    determinism/DeterminismTests.cpp
+    determinism/GoldenTests.cpp
+    fuzz/FuzzTests.cpp
+    profile/StatsTests.cpp
+    api/UmbrellaTests.cpp
     solver/SolverTests.cpp
     solver/JointTests.cpp
     solver/CcdTests.cpp)

@@ -1,6 +1,7 @@
 #include "cryo/world/Scene2.h"
 
 #include <algorithm>
+#include <chrono>
 
 #include "cryo/collision/NarrowPhase.h"
 #include "cryo/query/RayCast2.h"
@@ -29,45 +30,63 @@ Scalar shapeMinExtent(const Shape& shape)
 
 void Scene2::subStep(Scalar h)
 {
+    const auto stepStart = std::chrono::steady_clock::now();
+
     const int ccdSteps = computeCcdSubSteps(h);
     lastCcdSubSteps = ccdSteps;
 
     if (ccdSteps <= 1)
     {
         innerStep(h);
-        return;
+    }
+    else
+    {
+        // 时间细分：总时长不变，只把这一帧切成更小的时间片，
+        // 让每片的位移都小于"半个自身厚度"，窄相就不会因为跨过物体而漏检测。
+        const Scalar slice = h / Scalar(ccdSteps);
+        for (int i = 0; i < ccdSteps; ++i)
+        {
+            innerStep(slice);
+        }
     }
 
-    // 时间细分：总时长不变，只把这一帧切成更小的时间片，
-    // 让每片的位移都小于"半个自身厚度"，窄相就不会因为跨过物体而漏检测。
-    const Scalar slice = h / Scalar(ccdSteps);
-    for (int i = 0; i < ccdSteps; ++i)
-    {
-        innerStep(slice);
-    }
+    // 直接手驱 subStep 的调用方不经过 step()，这里自己补上耗时与步数
+    lastSubStepCount = 1;
+    m_stats.frameMilliseconds =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - stepStart).count() * 1e-6;
 }
 
 void Scene2::innerStep(Scalar h)
 {
+    std::uint64_t mark = m_profiler.begin();
+
     // 1. 用当前（上一步的）位姿做检测，得到带 margin 的预测接触
     m_collision.update();
+    m_profiler.end(ProfileStage::Collision, mark);
 
     // 2. 活动物体碰到睡眠体、或经关节连着睡眠体，先把它叫醒
+    mark = m_profiler.begin();
     if (enableSleeping)
     {
         m_sleep.wakeTouching(m_world, m_collision.manifolds());
         m_sleep.wakeJointed(m_world, m_jointSet);
     }
+    m_profiler.end(ProfileStage::Wake, mark);
 
     // 3. 重力与阻尼
+    mark = m_profiler.begin();
     m_world.forEachBody([&](Body2& body) { integrateVelocities(body, m_world.gravity, h); });
+    m_profiler.end(ProfileStage::IntegrateVelocities, mark);
 
     // 4. 建立约束（含冲量预热）
+    mark = m_profiler.begin();
     std::vector<Manifold>& manifolds = m_collision.mutableManifolds();
     m_solver.prepare(m_world, manifolds, solverConfig);
     m_jointSolver.prepare(m_jointSet, m_world, h);
+    m_profiler.end(ProfileStage::Prepare, mark);
 
     // 5. 接触与关节交替迭代：同一个速度迭代里互相看见对方的冲量
+    mark = m_profiler.begin();
     const int velocityIterations = std::max(solverConfig.velocityIterations, 0);
     for (int iteration = 0; iteration < velocityIterations; ++iteration)
     {
@@ -76,11 +95,15 @@ void Scene2::innerStep(Scalar h)
     }
     m_solver.writeBackImpulses();
     m_jointSolver.writeBackImpulses();
+    m_profiler.end(ProfileStage::SolveVelocity, mark);
 
     // 6. 用求解后的速度推进位姿
+    mark = m_profiler.begin();
     m_world.forEachBody([&](Body2& body) { integrateTransform(body, h); });
+    m_profiler.end(ProfileStage::IntegratePositions, mark);
 
     // 7. 位置修正：直接改位姿，不动速度（不注入能量）
+    mark = m_profiler.begin();
     const int positionIterations = std::max(solverConfig.positionIterations, 0);
     for (int iteration = 0; iteration < positionIterations; ++iteration)
     {
@@ -88,18 +111,23 @@ void Scene2::innerStep(Scalar h)
         m_jointSolver.solvePositionsOnce(jointConfig);
     }
     m_solver.reportIterationCounts(velocityIterations, positionIterations);
+    m_profiler.end(ProfileStage::SolvePosition, mark);
 
     // 8. 整岛休眠（接触与关节都算岛内连线）
+    mark = m_profiler.begin();
     if (enableSleeping)
     {
         m_sleep.update(m_world, manifolds, m_jointSet, h, sleepConfig);
     }
+    m_profiler.end(ProfileStage::Sleep, mark);
 
     m_world.clearForces();
     simulationTime += h;
 
     // 9. 接触事件：与上一子步的流形表差分（必须在下一帧覆盖碰撞世界之前）
+    mark = m_profiler.begin();
     computeContactEvents();
+    m_profiler.end(ProfileStage::Events, mark);
 }
 
 void Scene2::computeContactEvents()
@@ -211,6 +239,8 @@ void Scene2::step(Scalar realTimeStep)
         return;
     }
 
+    const auto frameStart = std::chrono::steady_clock::now();
+
     accumulator += realTimeStep;
 
     const Scalar maxTime = Scalar(maxSubSteps) * fixedTimeStep;
@@ -236,6 +266,70 @@ void Scene2::step(Scalar realTimeStep)
         accumulator = Scalar(0);
     }
     lastSubStepCount = count;
+
+    refreshStats();
+    const auto frameEnd = std::chrono::steady_clock::now();
+    m_stats.frameMilliseconds =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(frameEnd - frameStart).count() * 1e-6;
+}
+
+void Scene2::refreshStats()
+{
+    SceneStats stats;
+    stats.bodies = static_cast<int>(m_world.bodyCount());
+    stats.joints = static_cast<int>(m_jointSet.liveCount());
+    m_world.forEachBody([&stats](Body2& body) {
+        if (body.isDynamic())
+        {
+            ++stats.dynamicBodies;
+            if (body.awake)
+            {
+                ++stats.awakeBodies;
+            }
+        }
+    });
+
+    stats.broadphaseProxies = m_collision.broadPhase().proxyCount();
+    stats.pairs = m_collision.broadPhasePairCount();
+    stats.manifolds = static_cast<int>(m_collision.manifolds().size());
+    stats.contactPoints = contactPointCount();
+
+    const ContactSolver::Stats& solverStats = m_solver.stats();
+    stats.islands = m_sleep.lastIslandCount();
+    stats.solverRows = solverStats.constraints;
+    stats.jointRows = m_jointSolver.stats().rows;
+    stats.velocityIterations = solverStats.velocityIterations;
+    stats.positionIterations = solverStats.positionIterations;
+    stats.maxPenetration = solverStats.maxPenetration;
+    stats.totalNormalImpulse = solverStats.totalNormalImpulse;
+
+    stats.subSteps = lastSubStepCount;
+    stats.ccdSubSteps = lastCcdSubSteps;
+
+    for (const ContactEvent2& event : m_contactEvents)
+    {
+        switch (event.phase)
+        {
+            case ContactPhase::Begin:
+                ++stats.beginEvents;
+                break;
+            case ContactPhase::Persist:
+                ++stats.persistEvents;
+                break;
+            case ContactPhase::End:
+                ++stats.endEvents;
+                break;
+        }
+        if (event.sensor)
+        {
+            ++stats.sensorEvents;
+        }
+    }
+
+    stats.simulatedMilliseconds = static_cast<double>(lastSubStepCount) * static_cast<double>(fixedTimeStep) * 1000.0;
+    // 帧耗时由驱动方（step 或直接 subStep）写入，快照重建时不能把它清掉
+    stats.frameMilliseconds = m_stats.frameMilliseconds;
+    m_stats = stats;
 }
 
 int Scene2::awakeBodyCount()

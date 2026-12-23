@@ -1,0 +1,17 @@
+@PACKAGE_INIT@
+
+# Cryonux 的 CMake 包配置：提供 cryo::engine 与 cryo::math 两个导入目标。
+# 使用方：
+#     find_package(Cryonux 0.1 CONFIG REQUIRED)
+#     target_link_libraries(app PRIVATE cryo::engine)
+
+include(CMakeFindDependencyMacro)
+find_dependency(Threads)
+
+include("${CMAKE_CURRENT_LIST_DIR}/CryonuxTargets.cmake")
+
+# 这个包构建时用的标量类型（float / double）。双精度包与单精度包互不兼容，
+# 使用方可以据此做自检，避免把两套 API 混链。
+set(Cryonux_SCALAR_TYPE "@CRYO_SCALAR_NAME@")
+
+check_required_components(Cryonux)

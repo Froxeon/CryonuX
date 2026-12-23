@@ -1252,7 +1252,7 @@ bool saveBmp(const char* path)
     return true;
 }
 
-int renderShot(const char* path, double seconds, const char* cameraSpec, const char* demo)
+int renderShot(const char* path, double seconds, const char* cameraSpec, const char* demo, bool wantStats)
 {
     resizeFramebuffer(1400, 880);
     resetScene();
@@ -1301,6 +1301,7 @@ int renderShot(const char* path, double seconds, const char* cameraSpec, const c
     }
 
     const int steps = static_cast<int>(seconds * 120.0);
+    gScene.setProfiling(wantStats);
     for (int i = 0; i < steps; ++i)
     {
         if (gHasVehicle)
@@ -1315,6 +1316,24 @@ int renderShot(const char* path, double seconds, const char* cameraSpec, const c
     std::printf("bodies=%d pairs=%d contacts=%d awake=%d KE=%.1f\n", gScene.bodyCount(), gScene.lastPairCount(),
                 gScene.contactPointCount(), gScene.awakeBodyCount(), static_cast<double>(gScene.kineticEnergy()));
 
+    if (wantStats)
+    {
+        gScene.refreshStats();
+        std::printf("\n%s\n", gScene.stats().toString().c_str());
+        std::printf("\n%-20s %12s %10s\n", "stage", "ms/substep", "calls");
+        for (int i = 0; i < kProfileStageCount; ++i)
+        {
+            const ProfileStage stage = static_cast<ProfileStage>(i);
+            const ProfileSample sample = gScene.profiler().sample(stage);
+            if (sample.calls == 0)
+            {
+                continue;
+            }
+            std::printf("%-20s %12.4f %10d\n", profileStageName(stage),
+                        sample.milliseconds / static_cast<double>(sample.calls), sample.calls);
+        }
+    }
+
     return saveBmp(path) ? 0 : 1;
 }
 
@@ -1326,6 +1345,7 @@ int main(int argc, char** argv)
     const char* cameraSpec = nullptr;
     const char* demoSpec = nullptr;
     double shotSeconds = 3.0;
+    bool statsRequested = false;
     for (int i = 1; i < argc; ++i)
     {
         if (std::strcmp(argv[i], "--shot") == 0 && (i + 1) < argc)
@@ -1344,13 +1364,17 @@ int main(int argc, char** argv)
         {
             demoSpec = argv[++i];
         }
+        else if (std::strcmp(argv[i], "--stats") == 0)
+        {
+            statsRequested = true;
+        }
 
 
     }
 
     if (shotPath != nullptr)
     {
-        return renderShot(shotPath, shotSeconds, cameraSpec, demoSpec);
+        return renderShot(shotPath, shotSeconds, cameraSpec, demoSpec, statsRequested);
     }
 
     const HINSTANCE instance = GetModuleHandleA(nullptr);

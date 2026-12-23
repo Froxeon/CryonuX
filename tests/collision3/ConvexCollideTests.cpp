@@ -91,3 +91,39 @@ CRYO_TEST(Collision3Convex, BoxCapsulePenetratingNormalIsUnit)
     CRYO_CHECK(contact.separation < Scalar(0));
     CRYO_CHECK_APPROX_TOL(length(contact.normal), 1.0, 1e-4);
 }
+
+CRYO_TEST(Collision3Convex, CapsuleDeepInBoxTerminates)
+{
+    // 回归：胶囊深插盒时 EPA 的轮廓消隐必须收敛。曾经用"有向边反向配对"，
+    // 面朝向不一致时轮廓边只增不减、面数指数发散，double 下能直接卡死。
+    const Shape3 box = Shape3::makeBox(Scalar(0.5), Scalar(0.5), Scalar(0.5));
+    const Shape3 capsule = Shape3::makeCapsule(Scalar(0.25), Scalar(0.5));
+
+    Transform3 capsuleTransform = at(0.02, -0.03, 0.04);
+    capsuleTransform.rotation = Rotation3::fromAxisAngle(
+        normalized(Vec3(Scalar(0.3), Scalar(1), Scalar(0.2))), Scalar(0.7));
+
+    const ConvexContact contact = collideConvex(box, at(0, 0, 0), capsule, capsuleTransform);
+    CRYO_REQUIRE(contact.valid);
+    CRYO_CHECK(contact.separation < Scalar(0));
+    CRYO_CHECK(std::isfinite(static_cast<double>(contact.separation)));
+    CRYO_CHECK_APPROX_TOL(length(contact.normal), 1.0, 1e-3);
+    CRYO_CHECK(length(contact.pointA) < Scalar(100));
+    CRYO_CHECK(length(contact.pointB) < Scalar(100));
+}
+
+CRYO_TEST(Collision3Convex, CapsuleBarelyInBoxTerminates)
+{
+    // 浅穿透：盒面附近，EPA 的初始四面体接近退化，同样要走收敛路径
+    const Shape3 box = Shape3::makeBox(Scalar(0.5), Scalar(0.5), Scalar(0.5));
+    const Shape3 capsule = Shape3::makeCapsule(Scalar(0.2), Scalar(0.4));
+
+    Transform3 capsuleTransform = at(0.1, 0.45, -0.08);
+    capsuleTransform.rotation = Rotation3::fromAxisAngle(
+        normalized(Vec3(Scalar(1), Scalar(0.4), Scalar(-0.3))), Scalar(1.1));
+
+    const ConvexContact contact = collideConvex(box, at(0, 0, 0), capsule, capsuleTransform);
+    CRYO_REQUIRE(contact.valid);
+    CRYO_CHECK(contact.separation < Scalar(0));
+    CRYO_CHECK_APPROX_TOL(length(contact.normal), 1.0, 1e-3);
+}

@@ -6,6 +6,7 @@
 #include <utility>
 #include <vector>
 
+#include "cryo/core/Profiler.h"
 #include "cryo/collision3/BroadPhase3.h"
 #include "cryo/collision3/Manifold3.h"
 #include "cryo/collision3/Shape3.h"
@@ -15,6 +16,7 @@
 #include "cryo/solver/SleepManager.h"
 #include "cryo/world/ContactEvent.h"
 #include "cryo/world/Scene2.h"
+#include "cryo/world/SceneStats.h"
 
 namespace cryo
 {
@@ -169,6 +171,22 @@ public:
     /// 体按槽位升序重建，所以槽位编号与存档时一致；代际从 1 重新开始。
     bool loadSnapshot(const std::uint8_t* data, std::size_t size);
 
+    // ---------------- 可观测性（阶段九）----------------
+
+    /// 打开/关闭阶段耗时采样。关着的时候 begin() 只判一个 bool，不进时钟。
+    void setProfiling(bool on) { m_profiler.enable(on); }
+    bool profiling() const { return m_profiler.enabled(); }
+    void resetProfile() { m_profiler.reset(); }
+    Profiler& profiler() { return m_profiler; }
+    const Profiler& profiler() const { return m_profiler; }
+
+    /// 刷新计数器快照。要扫一遍体表（O(n)），所以不在每子步做：
+    /// step() 结尾自动刷一次；直接调 subStep() 的场景（测试、外部固定步循环）自己调。
+    void refreshStats();
+
+    /// 最近一次刷新出来的计数器快照。
+    const SceneStats& stats() const { return m_stats; }
+
     Scalar fixedTimeStep{Scalar(1.0) / Scalar(120.0)};
     int maxSubSteps{8};
     SolverConfig solverConfig;
@@ -322,6 +340,8 @@ private:
     bool m_tickDirty{true};
     std::vector<std::uint32_t> m_awakeIndices;
     int m_lastPairCount{0};
+    Profiler m_profiler;
+    SceneStats m_stats;
 };
 
 } // namespace cryo

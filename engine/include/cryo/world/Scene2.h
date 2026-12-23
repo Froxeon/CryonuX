@@ -6,11 +6,13 @@
 #include <vector>
 
 #include "cryo/collision/CollisionWorld.h"
+#include "cryo/core/Profiler.h"
 #include "cryo/dynamics/Joint.h"
 #include "cryo/solver/ContactSolver.h"
 #include "cryo/solver/JointSolver.h"
 #include "cryo/solver/SleepManager.h"
 #include "cryo/world/ContactEvent.h"
+#include "cryo/world/SceneStats.h"
 
 namespace cryo
 {
@@ -205,6 +207,31 @@ public:
     /// 顺序固定（Begin/Persist 按配对 key 升序在前，End 按配对 key 升序在后）。
     const std::vector<ContactEvent2>& contactEvents() const { return m_contactEvents; }
 
+    // ---------------- 快照（阶段九 2D 补齐）----------------
+
+    /// 把整个场景写成字节流：刚体状态、形状、关节。
+    /// 不含宽相、接触缓存与上一子步流形——那些是下一步会自动重建的运行期结构。
+    /// 布局是本构建内部格式（Scalar 按真实宽度写入），不跨 float/double 兼容。
+    void saveSnapshot(std::vector<std::uint8_t>& out) const;
+
+    /// 从快照重建场景。**只接受空场景**（体表为空），否则返回 false 且不动现状。
+    /// 体按槽位升序重建，所以槽位编号与存档时一致；代际从 1 重新开始。
+    bool loadSnapshot(const std::uint8_t* data, std::size_t size);
+
+    // ---------------- 可观测性（阶段九）----------------
+
+    /// 打开/关闭阶段耗时采样。关着的时候 begin() 只判一个 bool，不进时钟。
+    void setProfiling(bool on) { m_profiler.enable(on); }
+    bool profiling() const { return m_profiler.enabled(); }
+    void resetProfile() { m_profiler.reset(); }
+    Profiler& profiler() { return m_profiler; }
+    const Profiler& profiler() const { return m_profiler; }
+
+    /// 刷新计数器快照（O(n) 扫一遍体表）。step() 结尾自动刷；直接调 subStep() 时自己调。
+    void refreshStats();
+
+    const SceneStats& stats() const { return m_stats; }
+
 private:
     /// 不含 CCD 细分的单步：一帧物理的全部环节。
     void innerStep(Scalar h);
@@ -247,6 +274,8 @@ private:
     /// 本子步流形的排序副本（差分用，容量复用，零逐节点分配）。
     std::vector<std::pair<std::uint64_t, Manifold>> m_sortedManifolds;
     std::vector<ContactEvent2> m_contactEvents;
+    Profiler m_profiler;
+    SceneStats m_stats;
 };
 
 } // namespace cryo

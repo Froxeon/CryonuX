@@ -1,0 +1,108 @@
+
+************* Preparing the environment for Debugger Extensions Gallery repositories **************
+   ExtensionRepository : Implicit
+   UseExperimentalFeatureForNugetShare : true
+   AllowNugetExeUpdate : true
+   NonInteractiveNuget : true
+   AllowNugetMSCredentialProviderInstall : true
+   AllowParallelInitializationOfLocalRepositories : true
+   EnableRedirectToChakraJsProvider : false
+
+   -- Configuring repositories
+      ----> Repository : LocalInstalled, Enabled: true
+      ----> Repository : UserExtensions, Enabled: true
+
+>>>>>>>>>>>>> Preparing the environment for Debugger Extensions Gallery repositories completed, duration 0.000 seconds
+
+************* Waiting for Debugger Extensions Gallery to Initialize **************
+
+>>>>>>>>>>>>> Waiting for Debugger Extensions Gallery to Initialize completed, duration 0.032 seconds
+   ----> Repository : UserExtensions, Enabled: true, Packages count: 0
+   ----> Repository : LocalInstalled, Enabled: true, Packages count: 30
+
+Microsoft (R) Windows Debugger Version 10.0.28000.2270 AMD64
+Copyright (c) Microsoft Corporation. All rights reserved.
+
+*** wait with pending attach
+
+************* Path validation summary **************
+Response                         Time (ms)     Location
+Deferred                                       srv*
+Symbol search path is: srv*
+Executable search path is: 
+
++------------------------------------------------------------------------+
+| This target supports Hardware-enforced Stack Protection. A HW based    |
+| "Shadow Stack" may be available to assist in debugging and analysis.   |
+| See aka.ms/userhsp for more info.                                      |
+|                                                                        |
+| dps @ssp                                                               |
+|                                                                        |
++------------------------------------------------------------------------+
+
+ModLoad: 00007ff6`24cb0000 00007ff6`24d35000   H:\Programming\Projects\CppProject\CryonuX\scratch\probe7.exe
+ModLoad: 00007ff9`b3130000 00007ff9`b339c000   C:\WINDOWS\SYSTEM32\ntdll.dll
+ModLoad: 00007ff9`b24f0000 00007ff9`b25bb000   C:\WINDOWS\System32\KERNEL32.DLL
+ModLoad: 00007ff9`b06a0000 00007ff9`b0aa9000   C:\WINDOWS\System32\KERNELBASE.dll
+ModLoad: 00007ff9`a7bf0000 00007ff9`a7cb8000   D:\ProgramFiles\Doubao\app\sbox\x64\aiep_sbox.dll
+ModLoad: 00007ff9`b0c20000 00007ff9`b0d6c000   C:\WINDOWS\System32\ucrtbase.dll
+ModLoad: 00007ff9`86c70000 00007ff9`86c86000   C:\msys64\ucrt64\bin\libwinpthread-1.dll
+ModLoad: 00007ff9`86a00000 00007ff9`86a2b000   C:\msys64\ucrt64\bin\libgcc_s_seh-1.dll
+ModLoad: 00007ff8`f85b0000 00007ff8`f883f000   C:\msys64\ucrt64\bin\libstdc++-6.dll
+ModLoad: 00007ff8`d6920000 00007ff8`d69b0000   D:\ProgramFiles\Doubao\app\sbox\x64\aiep_ipc.dll
+ModLoad: 00007ff9`b1310000 00007ff9`b13cb000   C:\WINDOWS\System32\advapi32.dll
+ModLoad: 00007ff9`b1520000 00007ff9`b15c9000   C:\WINDOWS\System32\msvcrt.dll
+ModLoad: 00007ff9`b11f0000 00007ff9`b1298000   C:\WINDOWS\System32\sechost.dll
+ModLoad: 00007ff9`b1400000 00007ff9`b1518000   C:\WINDOWS\System32\RPCRT4.dll
+ModLoad: 00007ff9`af750000 00007ff9`af75c000   C:\WINDOWS\SYSTEM32\CRYPTBASE.DLL
+ModLoad: 00007ff9`b0ab0000 00007ff9`b0b5c000   C:\WINDOWS\System32\bcryptPrimitives.dll
+ModLoad: 00007ff9`ad850000 00007ff9`ada9c000   C:\WINDOWS\SYSTEM32\dbghelp.dll
+ModLoad: 00007ff9`b0e40000 00007ff9`b11e5000   C:\WINDOWS\System32\combase.dll
+ModLoad: 00007ff9`b2870000 00007ff9`b2949000   C:\WINDOWS\System32\OLEAUT32.dll
+ModLoad: 00007ff9`b0b70000 00007ff9`b0c13000   C:\WINDOWS\System32\msvcp_win.dll
+ModLoad: 00007ff9`94930000 00007ff9`9496b000   C:\WINDOWS\SYSTEM32\dbgcore.DLL
+(5d98.5508): Break instruction exception - code 80000003 (first chance)
+ntdll!DbgBreakPoint:
+00007ff9`b3256ae0 cc              int     3
+0:008> cdb: Reading initial command '~0k 30; q'
+Child-SP          RetAddr               Call Site
+00000010`bb7fc1a8 00007ff9`a7c170a8     ntdll!NtWriteFile+0x14
+00000010`bb7fc1b0 00007ff9`a7bf660f     aiep_sbox+0x270a8
+00000010`bb7fc210 00007ff9`a7c16efa     aiep_sbox+0x660f
+00000010`bb7fc4e0 00007ff9`b075454d     aiep_sbox+0x26efa
+00000010`bb7fc580 00007ff9`b0c3d517     KERNELBASE!WriteFile+0x8d
+00000010`bb7fc5f0 00007ff9`b0c3c7b5     ucrtbase!write_text_ansi_nolock+0xc7
+00000010`bb7fda60 00007ff9`b0c3c3be     ucrtbase!write_nolock+0x195
+00000010`bb7fdb10 00007ff9`b0c3bf75     ucrtbase!write_internal+0xae
+00000010`bb7fdb70 00007ff9`b0c3be20     ucrtbase!write_buffer_nolock<char>+0xd5
+00000010`bb7fdba0 00007ff9`b0c3da6b     ucrtbase!common_flush_and_write_nolock<char>+0x80
+00000010`bb7fdbd0 00007ff9`b0c3d972     ucrtbase!_fputc_internal+0xdb
+00000010`bb7fdc20 00007ff6`24ce76cd     ucrtbase!fputc+0x42
+00000010`bb7fdc90 00007ff6`24ce8b05     probe7+0x376cd
+00000010`bb7fdcc0 00007ff6`24ce8e25     probe7+0x38b05
+00000010`bb7fdd10 00007ff6`24ce90bb     probe7+0x38e25
+00000010`bb7fdd50 00007ff6`24ce998a     probe7+0x390bb
+00000010`bb7fddd0 00007ff6`24ce7562     probe7+0x3998a
+00000010`bb7fdec0 00007ff6`24cc2cdf     probe7+0x37562
+00000010`bb7fdf20 00007ff6`24cc155c     probe7+0x12cdf
+00000010`bb7fe3f0 00007ff6`24ccf0ca     probe7+0x1155c
+00000010`bb7fe5d0 00007ff6`24cd9dc0     probe7+0x1f0ca
+00000010`bb7fea10 00007ff6`24cde3e3     probe7+0x29dc0
+00000010`bb7fece0 00007ff6`24cdfc4c     probe7+0x2e3e3
+00000010`bb7feda0 00007ff6`24cf5040     probe7+0x2fc4c
+00000010`bb7ff040 00007ff6`24cb10fa     probe7+0x45040
+00000010`bb7ffd50 00007ff9`b251dda7     probe7+0x10fa
+00000010`bb7ffdf0 00007ff9`b31f9c5c     KERNEL32!BaseThreadInitThunk+0x17
+00000010`bb7ffe20 00000000`00000000     ntdll!RtlUserThreadStart+0x2c
+quit:
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\atlmfc.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\concurrency.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\cpp_rest.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\ObjectiveC.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\stl.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Data.Json.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Devices.Geolocation.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Devices.Sensors.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\Windows.Media.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\windows.natvis'
+NatVis script unloaded from 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\Visualizers\winrt.natvis'
