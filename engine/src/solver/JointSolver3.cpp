@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 #include "cryo/core/Scalar.h"
 
@@ -10,6 +11,12 @@ namespace cryo
 
 namespace
 {
+
+/// 限位"算不算碰到"的死区：角度 2°，位移 5 mm，与 2D 一致。
+constexpr Scalar kLimitAngularSlop = Scalar(2) * kPi / Scalar(180);
+constexpr Scalar kLimitLinearSlop = Scalar(0.005);
+/// 单边行的另一侧不设限。
+constexpr Scalar kBig = std::numeric_limits<Scalar>::max();
 
 /// 小角度角位移乘到刚体上（位置修正用，和接触求解器同一套做法）。
 void applyRotationDelta(Body3& body, const Vec3& delta)
@@ -28,6 +35,31 @@ Vec3 anchorOffset(const Body3& body, const Vec3& localAnchor)
     return body.transform.rotation.rotate(localAnchor - body.massData.localCenterOfMass);
 }
 
+/// 姿态差转成"轴角向量"（旋转向量），位置修正就在这个量上做。
+/// w < 0 先翻符号，保证取到的是短弧；小角度下退化成 2·(x,y,z)，省掉 atan2 的病态。
+Vec3 rotationVector(const Rotation3& rotation)
+{
+    const Quat<Scalar>& q = rotation.q;
+    const Scalar sign = q.w < Scalar(0) ? Scalar(-1) : Scalar(1);
+    const Vec3 vector(q.x * sign, q.y * sign, q.z * sign);
+    const Scalar sinHalf = length(vector);
+    if (sinHalf <= Scalar(kEpsilon))
+    {
+        return vector * Scalar(2);
+    }
+    const Scalar angle = Scalar(2) * std::atan2(sinHalf, q.w * sign);
+    return vector * (angle / sinHalf);
+}
+
+/// 与 axis 正交的一对单位轴：先挑一个和 axis 不太平行的种子向量，再正交化两次。
+void tangentBasis(const Vec3& axis, Vec3& t1, Vec3& t2)
+{
+    const Vec3 seed = std::fabs(axis.data[0]) < Scalar(0.6) ? Vec3(Scalar(1), Scalar(0), Scalar(0))
+                                                           : Vec3(Scalar(0), Scalar(1), Scalar(0));
+    t1 = normalized(cross(axis, seed));
+    t2 = cross(axis, t1);
+}
+
 } // namespace
 
 Scalar JointSolver3::angularMassTerm(const Body3& body, const Vec3& r, const Vec3& direction)
@@ -36,26 +68,124 @@ Scalar JointSolver3::angularMassTerm(const Body3& body, const Vec3& r, const Vec
     return dot(direction, cross(angularDelta, r));
 }
 
-void JointSolver3::applyRow(Constraint& constraint, const Row& row, Scalar lambda)
+void JointSolver3::refreshRow(Constraint& constraint, Row& row)
 {
-    const Vec3 impulse = row.direction * lambda;
-    constraint.bodyA->linearVelocity -= impulse * constraint.invMassA;
-    constraint.bodyA->angularVelocity.value -=
-        constraint.bodyA->inertiaWorld.solve(angularCross(constraint.rA, impulse)).value;
-    constraint.bodyB->linearVelocity += impulse * constraint.invMassB;
-    constraint.bodyB->angularVelocity.value +=
-        constraint.bodyB->inertiaWorld.solve(angularCross(constraint.rB, impulse)).value;
+    if (row.angular)
+    {
+        // 角向行：平移 Jacobian 为零，只有角 Jacobian ±dir。
+        row.jvA = Vec3::zero();
+        row.jvB = Vec3::zero();
+        row.jwA = row.direction * Scalar(-1);
+        row.jwB = row.direction;
+        // 静态体的 invWorldTensor 是全零矩阵，solve 出来就是零，不必特判。
+        const Scalar k = dot(row.jwA, constraint.bodyA->inertiaWorld.solve(Angular3(row.jwA)).value) +
+                         dot(row.jwB, constraint.bodyB->inertiaWorld.solve(Angular3(row.jwB)).value);
+        row.mass = k > Scalar(kEpsilon) ? Scalar(1) / k : Scalar(0);
+        return;
+    }
+
+    if (!row.symmetric)
+    {
+        // 不对称平移行（滑轮）：B 侧方向自带比例，所以有效质量按各自的模长算。
+        row.jvA = row.direction * Scalar(-1);
+        row.jvB = row.directionB;
+        row.jwA = cross(constraint.rA, row.direction) * Scalar(-1);
+        row.jwB = cross(constraint.rB, row.directionB);
+        const Scalar k = constraint.invMassA * dot(row.direction, row.direction) +
+                         constraint.invMassB * dot(row.directionB, row.directionB) +
+                         angularMassTerm(*constraint.bodyA, constraint.rA, row.direction) +
+                         angularMassTerm(*constraint.bodyB, constraint.rB, row.directionB);
+        row.mass = k > Scalar(kEpsilon) ? Scalar(1) / k : Scalar(0);
+        return;
+    }
+
+    // 平移行：力臂 r 把线冲量耦合到角速度，idl 里 jw = r × dir。
+    row.jvA = row.direction * Scalar(-1);
+    row.jvB = row.direction;
+    row.jwA = cross(constraint.rA, row.direction) * Scalar(-1);
+    row.jwB = cross(constraint.rB, row.direction);
+    const Scalar k = constraint.invMassA + constraint.invMassB +
+                     angularMassTerm(*constraint.bodyA, constraint.rA, row.direction) +
+                     angularMassTerm(*constraint.bodyB, constraint.rB, row.direction);
+    row.mass = k > Scalar(kEpsilon) ? Scalar(1) / k : Scalar(0);
 }
 
-void JointSolver3::applyPositionImpulse(Constraint& constraint, const Vec3& direction, Scalar lambda)
+void JointSolver3::buildPulleyRow(Constraint& constraint, Row& row)
 {
-    const Vec3 impulse = direction * lambda;
-    constraint.bodyA->transform.position -= impulse * constraint.invMassA;
+    const Joint3& joint = *constraint.joint;
+    const Vec3 worldA = constraint.bodyA->transform.transformPoint(joint.localAnchorA);
+    const Vec3 worldB = constraint.bodyB->transform.transformPoint(joint.localAnchorB);
+    const Vec3 spanA = worldA - joint.groundAnchorA;
+    const Vec3 spanB = worldB - joint.groundAnchorB;
+    const Scalar lengthA = length(spanA);
+    const Scalar lengthB = length(spanB);
+
+    // 方向取"从固定端指向锚点"的单位向量；退化时退回 +Y，和关节轴的兜底一致。
+    const Vec3 unitA = lengthA > Scalar(kEpsilon) ? spanA / lengthA : Vec3(Scalar(0), Scalar(1), Scalar(0));
+    const Vec3 unitB = lengthB > Scalar(kEpsilon) ? spanB / lengthB : Vec3(Scalar(0), Scalar(1), Scalar(0));
+    (void)lengthB;
+
+    // dC/dv_A = unitA、dC/dv_B = ratio·unitB；Row 的约定是 jvA = -direction、jvB = +directionB。
+    row.angular = false;
+    row.symmetric = false;
+    row.direction = unitA * Scalar(-1);
+    row.directionB = unitB * joint.ratio;
+    refreshRow(constraint, row);
+}
+
+void JointSolver3::applyRow(Constraint& constraint, const Row& row, Scalar lambda)
+{
+    constraint.bodyA->linearVelocity += row.jvA * (lambda * constraint.invMassA);
+    constraint.bodyA->angularVelocity.value +=
+        constraint.bodyA->inertiaWorld.solve(Angular3(row.jwA * lambda)).value;
+    constraint.bodyB->linearVelocity += row.jvB * (lambda * constraint.invMassB);
+    constraint.bodyB->angularVelocity.value +=
+        constraint.bodyB->inertiaWorld.solve(Angular3(row.jwB * lambda)).value;
+}
+
+void JointSolver3::applyPositionImpulse(Constraint& constraint, const Row& row, Scalar lambda)
+{
+    constraint.bodyA->transform.position += row.jvA * (lambda * constraint.invMassA);
     applyRotationDelta(*constraint.bodyA,
-                       -constraint.bodyA->inertiaWorld.solve(angularCross(constraint.rA, impulse)).value);
-    constraint.bodyB->transform.position += impulse * constraint.invMassB;
+                       constraint.bodyA->inertiaWorld.solve(Angular3(row.jwA * lambda)).value);
+    constraint.bodyB->transform.position += row.jvB * (lambda * constraint.invMassB);
     applyRotationDelta(*constraint.bodyB,
-                       constraint.bodyB->inertiaWorld.solve(angularCross(constraint.rB, impulse)).value);
+                       constraint.bodyB->inertiaWorld.solve(Angular3(row.jwB * lambda)).value);
+}
+
+Vec3 JointSolver3::angularError(const Constraint& constraint)
+{
+    const Joint3& joint = *constraint.joint;
+    const Rotation3& rotationA = constraint.bodyA->transform.rotation;
+    const Rotation3& rotationB = constraint.bodyB->transform.rotation;
+
+    // 误差取世界系：E = T · R_B⁻¹，这样 rotvec(E) 就是"把 B 左乘多少能到 T"，
+    // 和 applyRotationDelta 的左乘（世界系）口径一致。取 B 局部系的写法只有小角度才对，
+    // 大角度会朝错误方向掰，姿态会慢慢飘走。
+    if (joint.type == JointType3::Weld)
+    {
+        // 目标：rotB = rotA · referenceRotation
+        const Rotation3 target = rotationA * joint.referenceRotation;
+        return rotationVector(target * rotationB.inverse());
+    }
+    // 其余类型参考"零相对转动"，Revolute 的自由自转由行方向（正交于轴）自然放过。
+    return rotationVector(rotationA * rotationB.inverse());
+}
+
+int JointSolver3::limitSide(const Constraint& constraint, Scalar slop)
+{
+    const Joint3& joint = *constraint.joint;
+    const Scalar measure =
+        jointAxisMeasure(joint, *constraint.bodyA, *constraint.bodyB) - joint.referenceAngle;
+    if (measure < joint.lowerLimit + slop)
+    {
+        return -1;
+    }
+    if (measure > joint.upperLimit - slop)
+    {
+        return 1;
+    }
+    return 0;
 }
 
 void JointSolver3::clear()
@@ -65,7 +195,7 @@ void JointSolver3::clear()
     m_stats = Stats{};
 }
 
-void JointSolver3::prepare(JointSet3& joints, World3& world, Scalar /*h*/, const std::vector<int>* bodyIsland)
+void JointSolver3::prepare(JointSet3& joints, World3& world, Scalar h, const std::vector<int>* bodyIsland)
 {
     m_constraints.clear();
     m_islandOffsets.clear();
@@ -117,37 +247,150 @@ void JointSolver3::prepare(JointSet3& joints, World3& world, Scalar /*h*/, const
         constraint.rA = anchorOffset(*bodyA, joint.localAnchorA);
         constraint.rB = anchorOffset(*bodyB, joint.localAnchorB);
 
-        if (joint.type == JointType3::Spherical)
+        auto addRow = [&](bool angular, int slot, const Vec3& direction) {
+            Row& row = constraint.rows[constraint.rowCount];
+            row = Row{};
+            row.direction = direction;
+            row.angular = angular;
+            row.slot = slot;
+            row.impulse = angular ? joint.angularImpulse[slot] : joint.impulse[slot];
+            row.lower = -kBig;
+            row.upper = kBig;
+            row.warmStart = true;
+            refreshRow(constraint, row);
+            constraint.rowCount += 1;
+        };
+
+        // 限位与马达：每帧现算、从零冲量开始解，所以不预热也不写回。
+        auto addFreeRow = [&](bool angular, const Vec3& direction) {
+            Row& row = constraint.rows[constraint.rowCount];
+            row = Row{};
+            row.direction = direction;
+            row.angular = angular;
+            row.slot = -1;
+            row.lower = -kBig;
+            row.upper = kBig;
+            row.warmStart = false;
+            row.bounded = true;
+            refreshRow(constraint, row);
+            constraint.rowCount += 1;
+        };
+
+        switch (joint.type)
+        {
+        case JointType3::Distance:
+        {
+            const Vec3 delta = bodyB->transform.transformPoint(joint.localAnchorB) -
+                               bodyA->transform.transformPoint(joint.localAnchorA);
+            const Scalar currentLength = length(delta);
+            addRow(false, 0, currentLength > Scalar(kEpsilon) ? delta / currentLength
+                                                             : Vec3(Scalar(0), Scalar(1), Scalar(0)));
+            break;
+        }
+
+        case JointType3::Spherical:
+            for (int i = 0; i < 3; ++i)
+            {
+                addRow(false, i, Vec3::axis(i));
+            }
+            break;
+
+        case JointType3::Revolute:
         {
             for (int i = 0; i < 3; ++i)
             {
-                Row row;
-                row.direction = Vec3::axis(i);
-                const Scalar k = constraint.invMassA + constraint.invMassB +
-                                 angularMassTerm(*bodyA, constraint.rA, row.direction) +
-                                 angularMassTerm(*bodyB, constraint.rB, row.direction);
-                row.mass = k > kEpsilon ? Scalar(1) / k : Scalar(0);
-                row.impulse = joint.impulse[i];
-                constraint.rows[i] = row;
+                addRow(false, i, Vec3::axis(i));
             }
-            constraint.rowCount = 3;
-        }
-        else
-        {
-            Vec3 axis = (bodyB->transform.transformPoint(joint.localAnchorB) -
-                         bodyA->transform.transformPoint(joint.localAnchorA));
-            const Scalar currentLength = length(axis);
-            axis = currentLength > kEpsilon ? axis / currentLength : Vec3(Scalar(0), Scalar(1), Scalar(0));
+            const Vec3 axis = normalized(bodyA->transform.rotation.rotate(joint.localAxisA));
+            Vec3 t1;
+            Vec3 t2;
+            tangentBasis(axis, t1, t2);
+            addRow(true, 0, t1);
+            addRow(true, 1, t2);
 
-            Row row;
-            row.direction = axis;
-            const Scalar k = constraint.invMassA + constraint.invMassB +
-                             angularMassTerm(*bodyA, constraint.rA, axis) +
-                             angularMassTerm(*bodyB, constraint.rB, axis);
-            row.mass = k > kEpsilon ? Scalar(1) / k : Scalar(0);
+            if (joint.enableLimit)
+            {
+                const int side = limitSide(constraint, kLimitAngularSlop);
+                if (side != 0)
+                {
+                    // 单边行：顶住下限时只准往正方向推，顶住上限时反过来。
+                    addFreeRow(true, axis);
+                    Row& row = constraint.rows[constraint.rowCount - 1];
+                    row.lower = side < 0 ? Scalar(0) : -kBig;
+                    row.upper = side < 0 ? kBig : Scalar(0);
+                }
+            }
+
+            if (joint.enableMotor)
+            {
+                addFreeRow(true, axis);
+                Row& row = constraint.rows[constraint.rowCount - 1];
+                row.bias = joint.motorSpeed;
+                const Scalar maxImpulse = joint.motorForce * h;
+                row.lower = -maxImpulse;
+                row.upper = maxImpulse;
+            }
+            break;
+        }
+
+        case JointType3::Prismatic:
+        {
+            const Vec3 axis = normalized(bodyA->transform.rotation.rotate(joint.localAxisA));
+            Vec3 t1;
+            Vec3 t2;
+            tangentBasis(axis, t1, t2);
+            addRow(false, 0, t1);
+            addRow(false, 1, t2);
+            for (int i = 0; i < 3; ++i)
+            {
+                addRow(true, i, Vec3::axis(i));
+            }
+
+            if (joint.enableLimit)
+            {
+                const int side = limitSide(constraint, kLimitLinearSlop);
+                if (side != 0)
+                {
+                    addFreeRow(false, axis);
+                    Row& row = constraint.rows[constraint.rowCount - 1];
+                    row.lower = side < 0 ? Scalar(0) : -kBig;
+                    row.upper = side < 0 ? kBig : Scalar(0);
+                }
+            }
+
+            if (joint.enableMotor)
+            {
+                addFreeRow(false, axis);
+                Row& row = constraint.rows[constraint.rowCount - 1];
+                row.bias = joint.motorSpeed;
+                const Scalar maxImpulse = joint.motorForce * h;
+                row.lower = -maxImpulse;
+                row.upper = maxImpulse;
+            }
+            break;
+        }
+
+        case JointType3::Pulley:
+        {
+            Row& row = constraint.rows[constraint.rowCount];
+            row = Row{};
+            row.slot = 0;
+            row.lower = -kBig;
+            row.upper = kBig;
+            row.warmStart = true;
             row.impulse = joint.impulse[0];
-            constraint.rows[0] = row;
-            constraint.rowCount = 1;
+            buildPulleyRow(constraint, row);
+            constraint.rowCount += 1;
+            break;
+        }
+
+        case JointType3::Weld:
+            for (int i = 0; i < 3; ++i)
+            {
+                addRow(false, i, Vec3::axis(i));
+                addRow(true, i, Vec3::axis(i));
+            }
+            break;
         }
 
         m_stats.constraints += 1;
@@ -179,15 +422,17 @@ void JointSolver3::prepare(JointSet3& joints, World3& world, Scalar /*h*/, const
         m_stats.islands = islandCount;
     }
 
-    // 预热：把上一帧的累积冲量先施加一遍
+    // 预热：把上一帧的累积冲量先施加一遍。限位与马达行每帧从零起解，不参与。
     for (Constraint& constraint : m_constraints)
     {
         for (int i = 0; i < constraint.rowCount; ++i)
         {
-            if (constraint.rows[i].impulse != Scalar(0))
+            const Row& row = constraint.rows[i];
+            if (!row.warmStart || row.impulse == Scalar(0) || row.mass <= Scalar(0))
             {
-                applyRow(constraint, constraint.rows[i], constraint.rows[i].impulse);
+                continue;
             }
+            applyRow(constraint, row, row.impulse);
         }
     }
 }
@@ -241,11 +486,39 @@ void JointSolver3::solveConstraintVelocities(Constraint& constraint)
     for (int i = 0; i < constraint.rowCount; ++i)
     {
         Row& row = constraint.rows[i];
-        const Vec3 velocityA = constraint.bodyA->linearVelocity + constraint.bodyA->angularVelocity.cross(constraint.rA);
-        const Vec3 velocityB = constraint.bodyB->linearVelocity + constraint.bodyB->angularVelocity.cross(constraint.rB);
-        const Scalar relativeVelocity = dot(row.direction, velocityB - velocityA);
 
-        const Scalar lambda = -row.mass * relativeVelocity;
+        // 平移行沿"零到阶段五"的写法算锚点相对速度，浮点运算顺序与那时完全一致；
+        // 角向行只有角 Jacobian，直接投影相对角速度。
+        // 不对称行（滑轮）两侧方向不同，按 Jacobian 逐项取投影。
+        const Scalar relativeVelocity =
+            row.symmetric
+                ? (row.angular
+                       ? dot(row.direction, constraint.bodyB->angularVelocity.value -
+                                                constraint.bodyA->angularVelocity.value)
+                       : dot(row.direction,
+                             (constraint.bodyB->linearVelocity +
+                              constraint.bodyB->angularVelocity.cross(constraint.rB)) -
+                                 (constraint.bodyA->linearVelocity +
+                                  constraint.bodyA->angularVelocity.cross(constraint.rA))))
+                : dot(row.jvB, constraint.bodyB->linearVelocity) +
+                      dot(row.jwB, constraint.bodyB->angularVelocity.value) +
+                      dot(row.jvA, constraint.bodyA->linearVelocity) +
+                      dot(row.jwA, constraint.bodyA->angularVelocity.value);
+
+        const Scalar lambda = row.bias == Scalar(0) ? -row.mass * relativeVelocity
+                                                    : row.mass * (row.bias - relativeVelocity);
+
+        if (row.bounded)
+        {
+            // 受限行（限位 / 马达）才做累积冲量的夹取。等值行走上面的原式直接累加，
+            // 不经过"先加再减"，Distance/Spherical 的浮点结果才逐位不变。
+            const Scalar newImpulse = std::max(row.lower, std::min(row.upper, row.impulse + lambda));
+            const Scalar delta = newImpulse - row.impulse;
+            row.impulse = newImpulse;
+            applyRow(constraint, row, delta);
+            continue;
+        }
+
         row.impulse += lambda;
         applyRow(constraint, row, lambda);
     }
@@ -265,8 +538,19 @@ void JointSolver3::writeBackImpulses()
     {
         for (int i = 0; i < constraint.rowCount; ++i)
         {
-            // Spherical 的行顺序就是 x/y/z，正好对上 impulse 的三个分量
-            constraint.joint->impulse[i] = constraint.rows[i].impulse;
+            const Row& row = constraint.rows[i];
+            if (row.slot < 0)
+            {
+                continue;
+            }
+            if (row.angular)
+            {
+                constraint.joint->angularImpulse[row.slot] = row.impulse;
+            }
+            else
+            {
+                constraint.joint->impulse[row.slot] = row.impulse;
+            }
         }
     }
 }
@@ -281,56 +565,115 @@ void JointSolver3::solvePositionsOnce(const JointConfig& config)
 
 void JointSolver3::solveConstraintPositions(Constraint& constraint, const JointConfig& config)
 {
-    if (constraint.joint->type == JointType3::Distance)
+    const Joint3& joint = *constraint.joint;
+
+    // 位置迭代会改姿态，力臂和 Jacobian 每轮都要重算。
+    constraint.rA = anchorOffset(*constraint.bodyA, joint.localAnchorA);
+    constraint.rB = anchorOffset(*constraint.bodyB, joint.localAnchorB);
+
+    for (int i = 0; i < constraint.rowCount; ++i)
     {
-        Vec3 error = constraint.bodyB->transform.transformPoint(constraint.joint->localAnchorB) -
-                     constraint.bodyA->transform.transformPoint(constraint.joint->localAnchorA);
-        const Scalar currentLength = length(error);
-        const Vec3 axis = currentLength > kEpsilon ? error / currentLength : Vec3(Scalar(0), Scalar(1), Scalar(0));
+        Row& row = constraint.rows[i];
+        // 限位与马达行只在速度迭代里起作用：限位的位置误差按"轴上的量"单独算，见下。
+        if (row.slot < 0)
+        {
+            continue;
+        }
+        // 滑轮的误差是"两侧绳长按比例加起来"，和锚点重合、轴上的标量都不同口径；
+        // 绳的方向随位置走，所以每轮按当前位姿重建这一行的 Jacobian。
+        if (!row.angular && joint.type == JointType3::Pulley)
+        {
+            buildPulleyRow(constraint, row);
+            if (row.mass <= Scalar(0))
+            {
+                continue;
+            }
+            const Vec3 worldA = constraint.bodyA->transform.transformPoint(joint.localAnchorA);
+            const Vec3 worldB = constraint.bodyB->transform.transformPoint(joint.localAnchorB);
+            const Scalar error = length(worldA - joint.groundAnchorA) +
+                                 joint.ratio * length(worldB - joint.groundAnchorB) - joint.length;
+            if (std::fabs(error) <= Scalar(kEpsilon))
+            {
+                continue;
+            }
+            Scalar correction = config.positionCorrectionRate * error;
+            correction = std::max(-config.maxLinearCorrection, std::min(config.maxLinearCorrection, correction));
+            applyPositionImpulse(constraint, row, -correction * row.mass);
+            continue;
+        }
 
-        Scalar correction = config.positionCorrectionRate * (currentLength - constraint.joint->length);
+        refreshRow(constraint, row);
+        if (row.mass <= Scalar(0))
+        {
+            continue;
+        }
+
+        // 误差每轮都要重取：上一行的修正可能已经动了姿态（2D 里也是这么做的）。
+        const Vec3 anchorError = constraint.bodyB->transform.transformPoint(joint.localAnchorB) -
+                                 constraint.bodyA->transform.transformPoint(joint.localAnchorA);
+        const Vec3 rotationError = angularError(constraint);
+
+        // Distance 的目标是"长度等于 length"，不是"锚点重合"，所以误差要减掉目标长度。
+        const bool distanceRow = !row.angular && joint.type == JointType3::Distance;
+        const Scalar error = row.angular ? dot(rotationError, row.direction)
+                                         : (distanceRow ? length(anchorError) - joint.length
+                                                        : dot(anchorError, row.direction));
+        const Scalar slop = row.angular ? config.angularSlop : Scalar(kEpsilon);
+        if (std::fabs(error) <= slop)
+        {
+            continue;
+        }
+
+        Scalar correction = config.positionCorrectionRate * error;
         correction = std::max(-config.maxLinearCorrection, std::min(config.maxLinearCorrection, correction));
-        if (std::fabs(correction) <= kEpsilon)
+        if (std::fabs(correction) <= Scalar(kEpsilon))
         {
-            return;
+            continue;
         }
 
-        constraint.rA = anchorOffset(*constraint.bodyA, constraint.joint->localAnchorA);
-        constraint.rB = anchorOffset(*constraint.bodyB, constraint.joint->localAnchorB);
-        const Scalar k = constraint.invMassA + constraint.invMassB +
-                         angularMassTerm(*constraint.bodyA, constraint.rA, axis) +
-                         angularMassTerm(*constraint.bodyB, constraint.rB, axis);
-        if (k <= kEpsilon)
-        {
-            return;
-        }
-
-        applyPositionImpulse(constraint, axis, -correction / k);
-        return;
+        // row.mass 是 1/k，所以冲量 = -correction / k = -correction * mass。
+        applyPositionImpulse(constraint, row, -correction * row.mass);
     }
 
-    for (int i = 0; i < 3; ++i)
+    // 限位：超出行程才修，且只推回区间内（单边）。铰链转角、滑轨位移都是"轴上的一个标量"，
+    // 所以现搭一条临时的轴向行来复用同一套 Jacobian 与有效质量。
+    if ((joint.type == JointType3::Revolute || joint.type == JointType3::Prismatic) && joint.enableLimit)
     {
-        const Vec3 error = constraint.bodyB->transform.transformPoint(constraint.joint->localAnchorB) -
-                           constraint.bodyA->transform.transformPoint(constraint.joint->localAnchorA);
-        const Vec3 direction = Vec3::axis(i);
-        Scalar correction = config.positionCorrectionRate * dot(error, direction);
-        correction = std::max(-config.maxLinearCorrection, std::min(config.maxLinearCorrection, correction));
-        if (std::fabs(correction) <= kEpsilon)
+        const bool angular = joint.type == JointType3::Revolute;
+        const Scalar measure =
+            jointAxisMeasure(joint, *constraint.bodyA, *constraint.bodyB) - joint.referenceAngle;
+        Scalar error = Scalar(0);
+        if (measure < joint.lowerLimit)
         {
-            continue;
+            error = measure - joint.lowerLimit;
+        }
+        else if (measure > joint.upperLimit)
+        {
+            error = measure - joint.upperLimit;
+        }
+        else
+        {
+            return;
         }
 
-        constraint.rA = anchorOffset(*constraint.bodyA, constraint.joint->localAnchorA);
-        constraint.rB = anchorOffset(*constraint.bodyB, constraint.joint->localAnchorB);
-        const Scalar k = constraint.invMassA + constraint.invMassB +
-                         angularMassTerm(*constraint.bodyA, constraint.rA, direction) +
-                         angularMassTerm(*constraint.bodyB, constraint.rB, direction);
-        if (k <= kEpsilon)
+        const Scalar slop = angular ? config.angularSlop : kLimitLinearSlop;
+        if (std::fabs(error) <= slop)
         {
-            continue;
+            return;
         }
-        applyPositionImpulse(constraint, direction, -correction / k);
+
+        Scalar correction = config.positionCorrectionRate * error;
+        correction = std::max(-config.maxLinearCorrection, std::min(config.maxLinearCorrection, correction));
+
+        Row row{};
+        row.angular = angular;
+        row.slot = -1;
+        row.direction = normalized(constraint.bodyA->transform.rotation.rotate(joint.localAxisA));
+        refreshRow(constraint, row);
+        if (row.mass > Scalar(0))
+        {
+            applyPositionImpulse(constraint, row, -correction * row.mass);
+        }
     }
 }
 

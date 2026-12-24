@@ -1,7 +1,63 @@
 #include "cryo/dynamics/Joint3.h"
 
+#include <cmath>
+
 namespace cryo
 {
+
+namespace
+{
+
+/// 轴归一化：零向量（或退化）按 +Y，和 Scene3 里"默认竖直"的直觉一致。
+Vec3 normalizeAxis(const Vec3& axis)
+{
+    const Scalar len = length(axis);
+    return len > Scalar(kEpsilon) ? axis / len : Vec3(Scalar(0), Scalar(1), Scalar(0));
+}
+
+void initJoint(Joint3& joint, const JointDef3& def)
+{
+    joint.type = def.type;
+    joint.bodyA = def.bodyA;
+    joint.bodyB = def.bodyB;
+    joint.localAnchorA = def.localAnchorA;
+    joint.localAnchorB = def.localAnchorB;
+    joint.length = def.length;
+    joint.localAxisA = normalizeAxis(def.localAxisA);
+    joint.enableLimit = def.enableLimit;
+    joint.lowerLimit = def.lowerLimit;
+    joint.upperLimit = def.upperLimit;
+    joint.enableMotor = def.enableMotor;
+    joint.motorSpeed = def.motorSpeed;
+    joint.motorForce = def.motorForce;
+    joint.referenceAngle = Scalar(0);
+    joint.groundAnchorA = def.groundAnchorA;
+    joint.groundAnchorB = def.groundAnchorB;
+    joint.ratio = def.ratio;
+    joint.collideConnected = def.collideConnected;
+    joint.impulse = Vec3::zero();
+    joint.angularImpulse = Vec3::zero();
+}
+
+} // namespace
+
+Scalar jointAxisMeasure(const Joint3& joint, const Body3& bodyA, const Body3& bodyB)
+{
+    if (joint.type == JointType3::Prismatic)
+    {
+        const Vec3 axis = bodyA.transform.rotation.rotate(joint.localAxisA);
+        const Vec3 delta = bodyB.transform.transformPoint(joint.localAnchorB) -
+                           bodyA.transform.transformPoint(joint.localAnchorA);
+        return dot(delta, axis);
+    }
+
+    // Revolute：相对旋转里绕轴的那一份。相对旋转取在 A 的局部系，所以直接投影到 localAxisA。
+    const Rotation3 relative = bodyA.transform.rotation.inverse() * bodyB.transform.rotation;
+    const Quat<Scalar>& q = relative.q;
+    const Scalar sign = q.w < Scalar(0) ? Scalar(-1) : Scalar(1);
+    const Vec3 vector(q.x * sign, q.y * sign, q.z * sign);
+    return Scalar(2) * std::atan2(dot(vector, joint.localAxisA), q.w * sign);
+}
 
 JointHandle JointSet3::create(const JointDef3& def)
 {
@@ -15,14 +71,7 @@ JointHandle JointSet3::create(const JointDef3& def)
         {
             slot.live = true;
             slot.generation += 1;
-            slot.joint.type = def.type;
-            slot.joint.bodyA = def.bodyA;
-            slot.joint.bodyB = def.bodyB;
-            slot.joint.localAnchorA = def.localAnchorA;
-            slot.joint.localAnchorB = def.localAnchorB;
-            slot.joint.length = def.length;
-            slot.joint.collideConnected = def.collideConnected;
-            slot.joint.impulse = Vec3::zero();
+            initJoint(slot.joint, def);
             handle.index = index;
             handle.generation = slot.generation;
             reused = true;
@@ -35,14 +84,7 @@ JointHandle JointSet3::create(const JointDef3& def)
         Slot slot;
         slot.live = true;
         slot.generation = 1;
-        slot.joint.type = def.type;
-        slot.joint.bodyA = def.bodyA;
-        slot.joint.bodyB = def.bodyB;
-        slot.joint.localAnchorA = def.localAnchorA;
-        slot.joint.localAnchorB = def.localAnchorB;
-        slot.joint.length = def.length;
-        slot.joint.collideConnected = def.collideConnected;
-        slot.joint.impulse = Vec3::zero();
+        initJoint(slot.joint, def);
         handle.index = static_cast<std::uint32_t>(m_slots.size());
         handle.generation = slot.generation;
         m_slots.push_back(slot);

@@ -23,7 +23,7 @@ C++20 刚体物理引擎，同时支持 2D 与 3D，零第三方依赖。
 cmake -S . -B build\vs2026 --preset vs2026
 cmake --build build\vs2026 --config RelWithDebInfo --parallel
 
-# 单元测试（257 条）
+# 单元测试（282 条）
 .\build\vs2026\tests\RelWithDebInfo\cryo_tests.exe
 
 # 场景基准 + 预算判定
@@ -101,13 +101,62 @@ int main()
 
 `step(h)` 接真实帧时间，内部按固定子步长切分（默认 120 Hz），所以物理结果不受帧率影响；需要逐子步手动驱动时用 `subStep(h)`。
 
+铰链与滑轨都可以加限位和马达，2D / 3D 的接口同名同义：
+
+```cpp
+cryo::JointDef3 hinge;
+hinge.type = cryo::JointType3::Revolute;
+hinge.bodyA = baseHandle;                            // 静态底座
+hinge.bodyB = doorHandle;                            // 门板
+hinge.setAxis(cryo::Vec3(0, 1, 0));                  // 写在 A 的局部系里，零向量按 +Y
+hinge.setLimit(cryo::Scalar(-1.2), cryo::Scalar(1.2));   // 转角限位（弧度），含端点
+hinge.setMotor(cryo::Scalar(2.0), cryo::Scalar(40.0));   // 目标 2 rad/s，最大力 40
+scene.addJoint(hinge);
+```
+
+限位是从创建时刻的转角/位移算起的相对量（`Scene3` 会把它记成零位并存进快照），马达的最大力按"力 × 子步长"换成每个子步的冲量上限。
+
+3D 还有一个滑轮关节：两边绳长按 `ratio` 加权之和守恒，所以一端下降多少、另一端就上升多少（按比例）：
+
+```cpp
+cryo::JointDef3 pulley;
+pulley.type = cryo::JointType3::Pulley;
+pulley.setBodies(leftHandle, rightHandle).setAnchors(cryo::Vec3(), cryo::Vec3());
+pulley.setPulley(cryo::Vec3(-2, 5, 0), cryo::Vec3(2, 5, 0), cryo::Scalar(1));  // 两个固定端 + 绳长比
+scene.addJoint(pulley);
+```
+
+滑轮只有一行约束，但两侧方向不同：求解器为此给每个约束行保留一支 `directionB`，等值行两支相同、浮点结果与原来逐位不变，只有滑轮按各自的模长算有效质量。目标绳长在创建时取当时的 `|anchorA-固定端A| + ratio·|anchorB-固定端B|`，固定端与比值都进快照。
+
+2D 侧同名同义，只是 2D 的约束行本来就存显式 Jacobian，两侧方向不同不必特判：
+
+```cpp
+cryo::JointDef2 pulley2;
+pulley2.type = cryo::JointType::Pulley;
+pulley2.setBodies(leftBox, rightBox);
+pulley2.setPulley(cryo::Vec2(-2.6, 7.6), cryo::Vec2(2.6, 7.6), cryo::Scalar(1));  // 目标绳长同样在创建时取
+scene.addJoint(pulley2);
+```
+
+3D 除了球/盒/胶囊，还有通用凸多面体；顶点表在构造时就转成"支撑平面表"，运行期只查平面不查拓扑：
+
+```cpp
+cryo::Vec3 points[6] = {/* 任意点集，内部会求凸包并丢掉内部点 */};
+cryo::Shape3 stone = cryo::Shape3::makeHull(points, 6);
+
+// 常用形状有现成工厂：八棱柱（横截面是正多边形，sides 上限 12）
+cryo::Shape3 pebble = cryo::Shape3::makeHullCylinder(8, cryo::Scalar(0.5), cryo::Scalar(0.3));
+```
+
+凸包的体积、质心、惯量张量由面多边形扇形分解算出，`computeMass` 按体积乘密度给质量；凸包参与的碰撞对走"面法线 SAT + 参考面裁剪"，所以能给出 4 点接触、能稳定堆叠，不靠 EPA 猜方向。
+
 ## 分层
 
 | 层 | 目录 | 内容 |
 |---|---|---|
 | 核心 | `engine/include/cryo/core` | 标量、基础类型、线程池、性能计数器、版本 |
 | 数学 | `cryo/math` | 向量、矩阵、四元数、旋转（2D 是角度、3D 是四元数）、变换、AABB |
-| 碰撞 | `cryo/collision`、`cryo/collision3` | 形状、宽相（2D X 轴扫描剪枝 SAP / 3D 动态 AABB 树 + 静态块流式）、窄相（2D 分离轴 / 3D GJK + EPA）、流形与接触缓存 |
+| 碰撞 | `cryo/collision`、`cryo/collision3` | 形状、宽相（2D X 轴扫描剪枝 SAP / 3D 动态 AABB 树 + 静态块流式）、窄相（2D 分离轴 / 3D GJK + EPA，凸包配对走面法线 SAT + 面裁剪）、流形与接触缓存 |
 | 动力学 | `cryo/dynamics` | 刚体、质量属性、积分器、2D/3D 关节 |
 | 求解器 | `cryo/solver` | 接触求解（块求解 + 按岛深度加码）、关节求解、建岛与睡眠管理 |
 | 世界 | `cryo/world` | `Scene2` / `Scene3`、接触事件、传感器、碰撞层、快照、统计 |
@@ -154,12 +203,14 @@ scene3.saveSnapshot(blob);          // 体、形状、关节、层、传感器�
 scene3.loadSnapshot(blob.data(), blob.size());   // 读回后仿真逐位继续
 ```
 
+关节的轴、焊接的参考姿态、限位与马达参数、限位零位角、以及上一子步的预热冲量都在存档里，所以装载之后的第一步约束求解和存档前完全一样，轨迹不会分叉。
+
 2D 快照保留多边形顶点表原样（不做质心平移），因此 float 末位也不会漂移。
 
 ## 测试与基准
 
 ```powershell
-# 四个配置全部为 257 条用例
+# 四个配置全部为 282 条用例
 .\build\vs2026\tests\RelWithDebInfo\cryo_tests.exe
 .\build\vs2026\tests\Debug\cryo_tests.exe
 .\build\gcc_tests.exe            # GCC float
@@ -173,11 +224,11 @@ ctest -C RelWithDebInfo -L perf --output-on-failure
 
 | 场景 | 体数 | 接触点 | 实际速度迭代 | 实测 ms/子步 | 预算 |
 |---|---|---|---|---|---|
-| `stack3d_4x4x12` | 193 | 788 | 30 | 4.07 | 10.00 |
-| `mixed3d_48` | 49 | 116 | 10 | 0.31 | 0.50 |
-| `joints3d_24x2` | 49 | 49 | 10 | 0.12 | 0.30 |
+| `stack3d_4x4x12` | 193 | 788 | 30 | 4.94 | 10.00 |
+| `mixed3d_48` | 49 | 116 | 10 | 0.27 | 0.50 |
+| `joints3d_24x2` | 49 | 49 | 10 | 0.15 | 0.30 |
 | `stack2d_20x10` | 201 | 403 | 10 | 0.32 | 0.60 |
-| `bridge2d_120` | 123 | 0 | 10 | 0.08 | 0.25 |
+| `bridge2d_120` | 123 | 0 | 10 | 0.09 | 0.25 |
 
 `stack3d` 的 30 次迭代不是常数，而是按塔高加码的结果：岛越深，接触迭代越多次，用稳定性换时间。`--profile` 会打印 11 个阶段的耗时占比
 （该场景下 `solve_vel` 约占 85%，与 788 接触点 × 30 轮的规模相符），阶段归因先看它，再决定优化方向。
@@ -197,14 +248,14 @@ ctest -C RelWithDebInfo -L perf --output-on-failure
 |---|---|
 | 左键拖动 / 中键拖动 / 滚轮 | 环绕 / 平移 / 缩放 |
 | 空格 | 在光标处丢一批方块 |
-| `1` `2` `3` | 切换生成形状（盒 / 球 / 胶囊） |
+| `1` `2` `3` `4` | 切换生成形状（盒 / 球 / 胶囊 / 凸包） |
 | `[` `]` | 调生成尺寸 |
 | `P` / `N` | 暂停 / 单步 |
 | `G` / `E` / `C` / `R` | 关重力 / 爆炸 / 清空动态体 / 重置场景 |
-| `T` / `V` | 生成布娃娃 / 生成车辆 |
+| `T` / `V` / `U` | 生成布娃娃 / 生成车辆 / 生成滑轮组 |
 | `F11` / `H` / `Esc` | 全屏 / 帮助 / 退出 |
 
-`--shot <路径> --seconds N --camera "yaw,pitch,distance" --demo ragdoll|vehicle|both [--stats]` 可离屏出图，用于无窗口截图与回归对比。
+`--shot <路径> --seconds N --camera "yaw,pitch,distance" --demo ragdoll|vehicle|both|pulley [--stats]` 可离屏出图，用于无窗口截图与回归对比。
 
 ## 安装与使用方
 
@@ -227,8 +278,8 @@ engine/include/cryo/      公开头文件（core / math / collision / collision3
 engine/src/               实现
 apps/sandbox2d|sandbox3d  交互式沙盒
 apps/collision_lab        碰撞调试实验室（逐对几何可视化）
-apps/solver_lab           求解器实验室（收敛过程可视化）
-tests/                    单元测试（257 条）
+apps/solver_lab           求解器实验室（收敛过程可视化，Demo 7 是 2D 滑轮）
+tests/                    单元测试（282 条）
 benchmarks/               场景基准与性能预算
 cmake/                    警示选项、包配置、使用方冒烟工程
 ```
@@ -239,13 +290,21 @@ cmake/                    警示选项、包配置、使用方冒烟工程
 |---|---|---|
 | 一 | 数学内核：标量、向量、矩阵、四元数、旋转、变换、AABB | 完成 |
 | 二 | 2D 动力学与碰撞：刚体、质量属性、宽相窄相、接触求解、`Scene2` | 完成 |
-| 三 | 2D 关节、CCD、完整管线：距离/旋转/棱柱/焊接/滑轮、连续碰撞 | 完成 |
+| 三 | 2D 关节、CCD、完整管线：距离/铰链/滑轨/焊接、连续碰撞 | 完成 |
 | 四 | 3D 形状、GJK + EPA、三维流形 | 完成 |
 | 五 | 3D 接触求解器、`BroadPhase3`、`Scene3`、3D 关节 | 完成 |
 | 六 | 3D 可交互沙盒与调试可视化 | 完成 |
 | 七 | 稳定性与并行：块求解、按岛深度加码、活动集、世界级并行、削减串行段 | 完成 |
 | 八 | 查询、接触事件、传感器、碰撞层、快照、2D/3D 高层组件 | 完成 |
 | 九 | 工程化：确定性护栏、可观测性、安装导出与 CI、2D 补齐、性能预算、文档 | 完成 |
+| 十 | 3D 关节补齐：铰链/滑轨/焊接与统一的约束行结构、限位与马达、轴与参考姿态入档 | 完成 |
+| 十一 | 3D 通用凸多面体形状：支撑平面式凸包、质量属性、面裁剪流形、射线与快照 | 完成 |
+| 十二 | 3D 滑轮关节：两侧绳长加权守恒、B 侧独立方向的不对称约束行、固定端与绳长比入档 | 完成 |
+| 十三 | 2D 滑轮关节：同名同义的 `setPulley`、手填 Jacobian 的单行约束、固定端与比值入档、求解器实验室 Demo 7 | 完成 |
+
+## 变更记录
+
+见 `CHANGELOG.md`。
 
 ## 许可
 

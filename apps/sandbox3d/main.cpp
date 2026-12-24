@@ -9,7 +9,7 @@
 //   中键拖动        平移观察中心
 //   滚轮            缩放（1.2 m ~ 60 m）
 //   右键单击        在当前选中的形状/尺寸下，于鼠标指向的地面位置生成物体
-//   1 / 2 / 3       切换 方块 / 球 / 胶囊
+//   1 / 2 / 3 / 4   切换 方块 / 球 / 胶囊 / 凸包
 //   [ / ]           缩小 / 放大待生成物体
 //   Space           往中心上方丢一把物体
 //   E               从中心向外爆冲一次
@@ -564,6 +564,57 @@ void emitCapsuleMesh(const View& view, const Transform3& transform, Scalar radiu
     emitLatheMesh(view, transform, transform.position, profile, 12, color);
 }
 
+void emitHullMesh(const View& view, const Transform3& transform, const ConvexHull3& hull, std::uint32_t color)
+{
+    // 凸包只存支撑平面不存拓扑，所以每个面靠"顶点落在平面上"重新收集，
+    // 再绕法线按极角排一圈扇形三角化——和窄相取面用的是同一套判据。
+    const Scalar tolerance = std::max(Scalar(1e-4), hull.boundRadius * Scalar(1e-4));
+    std::vector<Vec3> polygon;
+    polygon.reserve(static_cast<std::size_t>(ConvexHull3::kMaxVertices));
+
+    for (int faceIndex = 0; faceIndex < hull.faceCount; ++faceIndex)
+    {
+        const Vec3& localNormal = hull.faceNormals[faceIndex];
+        const Scalar offset = hull.faceOffsets[faceIndex];
+
+        polygon.clear();
+        for (int v = 0; v < hull.vertexCount; ++v)
+        {
+            if (std::fabs(dot(hull.vertices[v], localNormal) - offset) <= tolerance)
+            {
+                polygon.push_back(transform.transformPoint(hull.vertices[v]));
+            }
+        }
+        if (polygon.size() < 3)
+        {
+            continue;
+        }
+
+        const Vec3 normal = transform.rotation.rotate(localNormal);
+        const Vec3 helper = std::fabs(normal[1]) < Scalar(0.9) ? Vec3(Scalar(0), Scalar(1), Scalar(0))
+                                                              : Vec3(Scalar(1), Scalar(0), Scalar(0));
+        const Vec3 u = normalized(cross(helper, normal));
+        const Vec3 w = cross(normal, u);
+
+        Vec3 center{};
+        for (const Vec3& point : polygon)
+        {
+            center = center + point;
+        }
+        center = center / Scalar(polygon.size());
+
+        std::sort(polygon.begin(), polygon.end(), [&](const Vec3& lhs, const Vec3& rhs) {
+            return std::atan2(dot(lhs - center, w), dot(lhs - center, u)) <
+                   std::atan2(dot(rhs - center, w), dot(rhs - center, u));
+        });
+
+        for (std::size_t i = 1; i + 1 < polygon.size(); ++i)
+        {
+            emitTriangle(view, polygon[0], polygon[i], polygon[i + 1], normal, color);
+        }
+    }
+}
+
 void emitBodyMesh(const View& view, const Body3& body, const Shape3& shape, std::uint32_t color)
 {
     switch (shape.type)
@@ -576,6 +627,9 @@ void emitBodyMesh(const View& view, const Body3& body, const Shape3& shape, std:
         break;
     case ShapeType3::Capsule:
         emitCapsuleMesh(view, body.transform, shape.capsule.radius, shape.capsule.halfHeight, color);
+        break;
+    case ShapeType3::Hull:
+        emitHullMesh(view, body.transform, shape.hull, color);
         break;
     }
 }
@@ -661,6 +715,8 @@ const char* shapeName(ShapeType3 type)
         return "sphere";
     case ShapeType3::Capsule:
         return "capsule";
+    case ShapeType3::Hull:
+        return "hull";
     }
     return "?";
 }
@@ -691,6 +747,10 @@ BodyHandle spawnShape(ShapeType3 type, Scalar size, const Vec3& position, const 
         break;
     case ShapeType3::Capsule:
         shape = Shape3::makeCapsule(size * Scalar(0.62), size);
+        break;
+    case ShapeType3::Hull:
+        // 八棱柱：能滚、能立，还能一眼看出是多面体而不是圆柱
+        shape = Shape3::makeHullCylinder(8, size * Scalar(0.9), size * Scalar(0.55));
         break;
     }
 
@@ -756,6 +816,10 @@ void resetScene()
     // 塔顶再放两个球和一根胶囊，落上去能看出滚动和倾倒
     spawnShape(ShapeType3::Sphere, Scalar(0.45), Vec3(Scalar(0), Scalar(4.6), Scalar(0)), Vec3(Scalar(0), Scalar(0), Scalar(0)));
     spawnShape(ShapeType3::Capsule, Scalar(0.45), Vec3(Scalar(2.6), Scalar(1.4), Scalar(0.8)), Vec3(Scalar(0), Scalar(0), Scalar(0)));
+
+    // 侧面放两个凸包：八棱柱躺下来会滚，立起来会倒，一眼能看出多面体的接触面
+    spawnShape(ShapeType3::Hull, Scalar(0.5), Vec3(Scalar(-2.8), Scalar(1.2), Scalar(-1.6)), Vec3(Scalar(0), Scalar(0), Scalar(0)));
+    spawnShape(ShapeType3::Hull, Scalar(0.4), Vec3(Scalar(-2.4), Scalar(3.0), Scalar(1.8)), Vec3(Scalar(0), Scalar(0), Scalar(0)));
     gScene.wakeAll();
 }
 
@@ -812,6 +876,38 @@ void spawnVehicle()
     }
     gHasVehicle = true;
     gBodies.push_back(gVehicle.chassis());
+    gScene.wakeAll();
+}
+
+void spawnPulley()
+{
+    // 一根绕过定滑轮的绳：两端各挂一个箱子，加权总绳长守恒，所以一边下、另一边就上
+    const Vec3 groundA(Scalar(-2.2), Scalar(5.4), Scalar(0));
+    const Vec3 groundB(Scalar(2.2), Scalar(5.4), Scalar(0));
+
+    BodyDef3 post;
+    post.setType(BodyType::Static).setPosition(groundA);
+    const BodyHandle postLeft = gScene.createBody(post);
+    gScene.setShape(postLeft, Shape3::makeBox(Scalar(0.12), Scalar(0.12), Scalar(0.12)));
+    gBodies.push_back(postLeft);
+
+    BodyDef3 postRight = post;
+    postRight.setPosition(groundB);
+    const BodyHandle postRightHandle = gScene.createBody(postRight);
+    gScene.setShape(postRightHandle, Shape3::makeBox(Scalar(0.12), Scalar(0.12), Scalar(0.12)));
+    gBodies.push_back(postRightHandle);
+
+    const BodyHandle left = spawnShape(ShapeType3::Box, Scalar(0.45), Vec3(Scalar(-2.2), Scalar(4.2), Scalar(0)),
+                                       Vec3(Scalar(0), Scalar(0), Scalar(0)));
+    const BodyHandle right = spawnShape(ShapeType3::Hull, Scalar(0.5), Vec3(Scalar(2.2), Scalar(2.9), Scalar(0)),
+                                        Vec3(Scalar(0), Scalar(0), Scalar(0)));
+
+    JointDef3 def;
+    def.type = JointType3::Pulley;
+    def.setBodies(left, right).setAnchors(Vec3::zero(), Vec3::zero());
+    // 左边方块比右边八棱柱重，绳子总长不变，所以左降右升
+    def.setPulley(groundA, groundB, Scalar(1));
+    gScene.addJoint(def);
     gScene.wakeAll();
 }
 
@@ -945,8 +1041,8 @@ void drawHud()
         y += 6;
         SetTextColor(gMemoryDc, RGB(140, 156, 178));
         line("LMB drag orbit   MMB drag pan   wheel zoom   RMB click spawn at cursor");
-        line("1 box   2 sphere   3 capsule   [ ] size   Space drop   E explode");
-        line("T ragdoll   V vehicle   C clear   R reset   P pause   N step   G gravity");
+        line("1 box   2 sphere   3 capsule   4 hull   [ ] size   Space drop   E explode");
+        line("T ragdoll   V vehicle   U pulley   C clear   R reset   P pause   N step   G gravity");
         line("F11 fullscreen   H help");
     }
 
@@ -1044,6 +1140,9 @@ void handleKeyDown(int key)
     case '3':
         gSpawnType = ShapeType3::Capsule;
         break;
+    case '4':
+        gSpawnType = ShapeType3::Hull;
+        break;
     case '[':
         gSpawnSize = std::max(Scalar(0.15), gSpawnSize - Scalar(0.05));
         break;
@@ -1077,6 +1176,9 @@ void handleKeyDown(int key)
         break;
     case 'V':
         spawnVehicle();
+        break;
+    case 'U':
+        spawnPulley();
         break;
     case 'H':
         gShowHelp = !gShowHelp;
@@ -1273,6 +1375,10 @@ int renderShot(const char* path, double seconds, const char* cameraSpec, const c
         {
             spawnRagdoll();
             spawnVehicle();
+        }
+        else if (std::strcmp(demo, "pulley") == 0)
+        {
+            spawnPulley();
         }
     }
 

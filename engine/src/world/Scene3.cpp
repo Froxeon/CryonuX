@@ -167,6 +167,48 @@ JointHandle Scene3::addJoint(const JointDef3& def)
     }
 
     const JointHandle handle = m_jointSet.create(resolved);
+
+    // 滑轮的目标是"创建时刻的加权总绳长"，同样只能在这里取：定义阶段拿不到两体的实际位姿。
+    if (resolved.type == JointType3::Pulley && resolved.length <= Scalar(0))
+    {
+        const Body3* bodyA = m_world.getBody(resolved.bodyA);
+        const Body3* bodyB = m_world.getBody(resolved.bodyB);
+        Joint3* joint = m_jointSet.get(handle);
+        if (bodyA != nullptr && bodyB != nullptr && joint != nullptr)
+        {
+            const Vec3 anchorA = bodyA->transform.transformPoint(resolved.localAnchorA);
+            const Vec3 anchorB = bodyB->transform.transformPoint(resolved.localAnchorB);
+            joint->length = length(anchorA - resolved.groundAnchorA) +
+                            resolved.ratio * length(anchorB - resolved.groundAnchorB);
+        }
+    }
+
+    // Weld 的目标是"创建时刻的相对姿态"，所以参考旋转只能在这里定，不能进 JointDef：
+    // 定义阶段还不知道两体的实际姿态（快照重建时会把它覆盖成存档里的值）。
+    if (resolved.type == JointType3::Weld)
+    {
+        const Body3* bodyA = m_world.getBody(resolved.bodyA);
+        const Body3* bodyB = m_world.getBody(resolved.bodyB);
+        Joint3* joint = m_jointSet.get(handle);
+        if (bodyA != nullptr && bodyB != nullptr && joint != nullptr)
+        {
+            joint->referenceRotation = bodyA->transform.rotation.inverse() * bodyB->transform.rotation;
+        }
+    }
+
+    // 限位与马达都以"创建时刻的轴向量"为零位，理由和 Weld 的参考姿态一样：
+    // 定义阶段拿不到两体的实际位姿（快照重建时会把它覆盖成存档里的值）。
+    if (resolved.type == JointType3::Revolute || resolved.type == JointType3::Prismatic)
+    {
+        const Body3* bodyA = m_world.getBody(resolved.bodyA);
+        const Body3* bodyB = m_world.getBody(resolved.bodyB);
+        Joint3* joint = m_jointSet.get(handle);
+        if (bodyA != nullptr && bodyB != nullptr && joint != nullptr)
+        {
+            joint->referenceAngle = jointAxisMeasure(*joint, *bodyA, *bodyB);
+        }
+    }
+
     wakeBody(resolved.bodyA);
     wakeBody(resolved.bodyB);
     rebuildJointFilter();

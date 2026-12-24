@@ -20,13 +20,15 @@ namespace
 #endif
 
 /// 3D 事件场：3 堆砖 + 6 个落球 + 一对距离关节，跑 240 子步（2 秒）时的状态指纹。
-constexpr std::uint64_t kGoldenScene3Float = 0xBF4FBD30725D1EF3ull;
-constexpr std::uint64_t kGoldenScene3Double = 0xE633548CF1476EC1ull;
+/// 3D 关节求解器改成"平移行 + 角向行"通用结构后重录：距离关节的位置误差从
+/// "锚点位移投影"改成了正确的"当前长度 − 目标长度"，堆垛的静止姿态随之微变。
+constexpr std::uint64_t kGoldenScene3Float = 0xFDFB5AFBEBFEEF39ull;
+constexpr std::uint64_t kGoldenScene3Double = 0x87C13CF4B2FE2716ull;
 
 /// 同一场景跑到 900 子步（7.5 秒）——全部沉降入睡之后的位置。
 /// 这一条对求解器的迭代次数、休眠判定最敏感：改一点接触修正，堆垛就会换一个静止姿态。
-constexpr std::uint64_t kGoldenSettled3Float = 0x3479AE5AAFE0ED1Bull;
-constexpr std::uint64_t kGoldenSettled3Double = 0xE07FFE8697D94C00ull;
+constexpr std::uint64_t kGoldenSettled3Float = 0x3C01135B7B937C51ull;
+constexpr std::uint64_t kGoldenSettled3Double = 0xD27CCA60BC54B42Bull;
 
 /// 2D 事件场：3 堆砖 + 6 个落圆 + 一对距离关节，跑 240 子步。
 constexpr std::uint64_t kGoldenScene2Float = 0x5F95EACDD5820E33ull;

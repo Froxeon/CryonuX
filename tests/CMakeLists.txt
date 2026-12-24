@@ -17,9 +17,14 @@ add_executable(cryo_tests
     collision/ContactCacheTests.cpp
     collision3/BroadPhase3Tests.cpp
     collision3/ConvexCollideTests.cpp
+    collision3/Hull3Tests.cpp
     collision3/NarrowPhase3Tests.cpp
     collision3/Shape3Tests.cpp
     dynamics3/Joint3Tests.cpp
+    joints3/Joint3TypesTests.cpp
+    joints3/Joint3LimitMotorTests.cpp
+    joints3/Joint3PulleyTests.cpp
+    joints2/Joint2PulleyTests.cpp
     world3/Scene3Tests.cpp
     query/Query2Tests.cpp
     events/Events2Tests.cpp

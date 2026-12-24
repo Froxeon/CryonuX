@@ -112,6 +112,23 @@ CRYO_TEST(Collision3Convex, CapsuleDeepInBoxTerminates)
     CRYO_CHECK(length(contact.pointB) < Scalar(100));
 }
 
+CRYO_TEST(Collision3Convex, SmallCapsuleOnLargeGroundKeepsFaceNormal)
+{
+    // 地面式大静态盒（20 m）与小胶囊（0.4 m）差 25 倍尺度：EPA 在这种尺度差下
+    // 容易选出斜的最近面，把法线和深度都算错，进而把物体往地里压。
+    const Shape3 ground = Shape3::makeBox(Vec3(Scalar(20), Scalar(0.5), Scalar(20)));
+    const Shape3 capsule = Shape3::makeCapsule(Scalar(0.4), Scalar(0.4));
+
+    Transform3 capsuleTransform = at(0.1, 0.35, -0.07);
+    capsuleTransform.rotation =
+        Rotation3::fromAxisAngle(Vec3(Scalar(1), Scalar(0), Scalar(0)), Scalar(kPi) / Scalar(2));
+
+    const ConvexContact contact = collideConvex(ground, at(0, -0.5, 0), capsule, capsuleTransform);
+    CRYO_REQUIRE(contact.valid);
+    CRYO_CHECK(contact.normal[1] > Scalar(0.99));
+    CRYO_CHECK_APPROX_TOL(contact.separation, -0.05, 1e-3);
+}
+
 CRYO_TEST(Collision3Convex, CapsuleBarelyInBoxTerminates)
 {
     // 浅穿透：盒面附近，EPA 的初始四面体接近退化，同样要走收敛路径

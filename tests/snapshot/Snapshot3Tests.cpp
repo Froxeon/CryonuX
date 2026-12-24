@@ -1,3 +1,4 @@
+#include <cmath>
 #include <cstring>
 #include <vector>
 
@@ -165,5 +166,75 @@ CRYO_TEST(World3Snapshot, KeepsSensorsJointsAndMaterials)
     for (std::size_t i = 0; i < lhs.size(); ++i)
     {
         CRYO_CHECK(std::memcmp(&lhs[i], &rhs[i], sizeof(Scalar)) == 0);
+    }
+}
+
+CRYO_TEST(World3Snapshot, KeepsAngularJointAxesAndWeldPose)
+{
+    // 铰链轴、焊接的参考姿态都是"创建时算出来"的量：存档不带上它们，
+    // 重新 load 时会按重建后的姿态再算一遍，两条轨迹立刻分叉。
+    Scene3 source;
+    source.enableSleeping = false;
+    makeGround(source);
+
+    BodyDef3 postDef;
+    postDef.setType(BodyType::Static).setPosition(Vec3(Scalar(0), Scalar(2), Scalar(0)));
+    const BodyHandle post = source.createBody(postDef);
+    source.setShape(post, Shape3::makeBox(Vec3(Scalar(0.1), Scalar(1), Scalar(0.1))));
+
+    const BodyHandle door = addBox(source, Vec3(Scalar(1), Scalar(2), Scalar(0)),
+                                   Vec3(Scalar(1), Scalar(1), Scalar(0.05)));
+    JointDef3 hinge;
+    hinge.type = JointType3::Revolute;
+    hinge.bodyA = post;
+    hinge.bodyB = door;
+    hinge.localAnchorB = Vec3(Scalar(-1), Scalar(0), Scalar(0));
+    hinge.setAxis(Vec3(Scalar(0), Scalar(1), Scalar(0)));
+    hinge.setLimit(Scalar(-1.2), Scalar(1.2));
+    source.addJoint(hinge);
+
+    // 焊接那一对带 0.3 rad 的初始倾斜，参考姿态取的就是这份倾斜
+    const BodyHandle arm = addBox(source, Vec3(Scalar(0), Scalar(5), Scalar(2)),
+                                  Vec3(Scalar(1), Scalar(0.1), Scalar(0.1)));
+    source.getBody(arm)->transform.rotation =
+        Rotation3::fromAxisAngle(Vec3(Scalar(0), Scalar(0), Scalar(1)), Scalar(0.3));
+    const BodyHandle anchor = addBox(source,
+                                     Vec3(Scalar(0) - std::cos(Scalar(0.3)),
+                                          Scalar(5) - std::sin(Scalar(0.3)), Scalar(2)),
+                                     Vec3(Scalar(0.1), Scalar(0.1), Scalar(0.1)));
+
+    JointDef3 weld;
+    weld.type = JointType3::Weld;
+    weld.bodyA = arm;
+    weld.bodyB = anchor;
+    weld.localAnchorA = Vec3(Scalar(-1), Scalar(0), Scalar(0));
+    weld.localAnchorB = Vec3(Scalar(0), Scalar(0), Scalar(0));
+    source.addJoint(weld);
+
+    for (int i = 0; i < 60; ++i)
+    {
+        source.subStep(kStep);
+    }
+
+    std::vector<std::uint8_t> bytes;
+    source.saveSnapshot(bytes);
+
+    Scene3 restored;
+    restored.enableSleeping = false;
+    CRYO_REQUIRE(restored.loadSnapshot(bytes.data(), bytes.size()));
+    CRYO_CHECK(restored.jointCount() == source.jointCount());
+
+    for (int i = 0; i < 120; ++i)
+    {
+        source.subStep(kStep);
+        restored.subStep(kStep);
+    }
+
+    const std::vector<Scalar> lhsPoses = poseSignature(source);
+    const std::vector<Scalar> rhsPoses = poseSignature(restored);
+    CRYO_REQUIRE(lhsPoses.size() == rhsPoses.size());
+    for (std::size_t i = 0; i < lhsPoses.size(); ++i)
+    {
+        CRYO_CHECK(std::memcmp(&lhsPoses[i], &rhsPoses[i], sizeof(Scalar)) == 0);
     }
 }

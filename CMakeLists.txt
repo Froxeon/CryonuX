@@ -49,6 +49,7 @@ add_library(cryo_engine STATIC
     engine/src/collision/NarrowPhase.cpp
     engine/src/collision/Shape.cpp
     engine/src/collision3/BroadPhase3.cpp
+    engine/src/collision3/ConvexHull3.cpp
     engine/src/collision3/Epa.cpp
     engine/src/collision3/Gjk.cpp
     engine/src/collision3/NarrowPhase3.cpp

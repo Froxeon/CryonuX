@@ -127,6 +127,14 @@ void Scene2::saveSnapshot(std::vector<std::uint8_t>& out) const
         writer.scalar(joint.motorSpeed);
         writer.scalar(joint.motorForce);
         writer.u8(joint.collideConnected ? 1 : 0);
+        writer.vec2(joint.groundAnchorA);
+        writer.vec2(joint.groundAnchorB);
+        writer.scalar(joint.ratio);
+        // 预热冲量：不存的话，装载后的第一步从零冲量开始解，轨迹会和存档前分叉
+        writer.scalar(joint.impulse0);
+        writer.scalar(joint.impulse1);
+        writer.scalar(joint.impulse2);
+        writer.scalar(joint.impulse3);
     });
 }
 
@@ -281,13 +289,19 @@ bool Scene2::loadSnapshot(const std::uint8_t* data, std::size_t size)
         std::uint8_t enableLimit = 0;
         std::uint8_t enableMotor = 0;
         std::uint8_t collideConnected = 0;
+        Scalar impulse0 = 0;
+        Scalar impulse1 = 0;
+        Scalar impulse2 = 0;
+        Scalar impulse3 = 0;
         JointDef2 def;
         if (!reader.u8(type) || !reader.u32(indexA) || !reader.u32(generationA) || !reader.u32(indexB) ||
             !reader.u32(generationB) || !reader.vec2(def.localAnchorA) || !reader.vec2(def.localAnchorB) ||
             !reader.vec2(def.localAxisA) || !reader.scalar(def.length) || !reader.scalar(def.referenceAngle) ||
             !reader.u8(enableLimit) || !reader.scalar(def.lowerLimit) || !reader.scalar(def.upperLimit) ||
             !reader.u8(enableMotor) || !reader.scalar(def.motorSpeed) || !reader.scalar(def.motorForce) ||
-            !reader.u8(collideConnected))
+            !reader.u8(collideConnected) || !reader.vec2(def.groundAnchorA) || !reader.vec2(def.groundAnchorB) ||
+            !reader.scalar(def.ratio) || !reader.scalar(impulse0) || !reader.scalar(impulse1) ||
+            !reader.scalar(impulse2) || !reader.scalar(impulse3))
         {
             return false;
         }
@@ -297,7 +311,15 @@ bool Scene2::loadSnapshot(const std::uint8_t* data, std::size_t size)
         def.enableLimit = enableLimit != 0;
         def.enableMotor = enableMotor != 0;
         def.collideConnected = collideConnected != 0;
-        addJoint(def);
+        const JointHandle jointHandle = addJoint(def);
+        Joint2* joint = m_jointSet.get(jointHandle);
+        if (joint != nullptr)
+        {
+            joint->impulse0 = impulse0;
+            joint->impulse1 = impulse1;
+            joint->impulse2 = impulse2;
+            joint->impulse3 = impulse3;
+        }
     }
 
     // 关节表的"不碰撞配对"由 addJoint 增量重建，这里再兜一次保证与存档一致

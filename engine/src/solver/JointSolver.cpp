@@ -287,6 +287,32 @@ void JointSolver::buildRows(Constraint& constraint, Scalar h)
         constraint.rowCount = 3;
         break;
     }
+
+    case JointType::Pulley:
+    {
+        // 两侧绳子的方向各自朝外，Jacobian 两支不对称，只能手填。
+        const Vec2 deltaA = pointA - joint.groundAnchorA;
+        const Vec2 deltaB = pointB - joint.groundAnchorB;
+        const Scalar lenA = length(deltaA);
+        const Scalar lenB = length(deltaB);
+        const Vec2 unitA = lenA > Scalar(kEpsilon) ? deltaA / lenA : Vec2(Scalar(1), Scalar(0));
+        const Vec2 unitB = lenB > Scalar(kEpsilon) ? deltaB / lenB : Vec2(Scalar(1), Scalar(0));
+
+        Row& row = constraint.rows[0];
+        row = Row{};
+        row.jvA = unitA;
+        row.jvB = unitB * joint.ratio;
+        row.jwA = cross(constraint.rA, unitA);
+        row.jwB = joint.ratio * cross(constraint.rB, unitB);
+        row.mass = effectiveMass(constraint, row.jvA, row.jvB, row.jwA, row.jwB);
+        row.lower = -kBig;
+        row.upper = kBig;
+        row.bias = Scalar(0);
+        row.impulse = joint.impulse0;
+        row.warmStart = true;
+        constraint.rowCount = 1;
+        break;
+    }
     }
 }
 
@@ -385,6 +411,44 @@ void JointSolver::solvePositionsOnce(const JointConfig& config)
             const Vec2 impulse = normal * (-rate * error / k);
             applyPositionImpulse(bodyA, constraint.invMassA, constraint.invIA, rA, bodyB, constraint.invMassB,
                                  constraint.invIB, rB, impulse);
+            break;
+        }
+
+        case JointType::Pulley:
+        {
+            // 两侧绳长加权和：误差按 Jacobian 手工施加，速度行各支方向不同，没法走对称路径
+            const Vec2 deltaA = pointA - joint.groundAnchorA;
+            const Vec2 deltaB = pointB - joint.groundAnchorB;
+            const Scalar lenA = length(deltaA);
+            const Scalar lenB = length(deltaB);
+            if (lenA <= Scalar(kEpsilon) || lenB <= Scalar(kEpsilon))
+            {
+                continue;
+            }
+            const Vec2 unitA = deltaA / lenA;
+            const Vec2 unitB = deltaB / lenB;
+
+            const Scalar error =
+                clampValue(lenA + joint.ratio * lenB - joint.length, -maxCorrection, maxCorrection);
+            if (std::fabs(error) <= Scalar(kEpsilon))
+            {
+                continue;
+            }
+
+            const Scalar rnA = cross(rA, unitA);
+            const Scalar rnB = joint.ratio * cross(rB, unitB);
+            const Scalar k = constraint.invMassA + constraint.invMassB * joint.ratio * joint.ratio +
+                             constraint.invIA * rnA * rnA + constraint.invIB * rnB * rnB;
+            if (k <= Scalar(kEpsilon))
+            {
+                continue;
+            }
+
+            const Scalar lambda = -rate * error / k;
+            bodyA.transform.position += unitA * (lambda * constraint.invMassA);
+            bodyA.transform.rotation.angle = wrapAngle(bodyA.transform.rotation.angle + constraint.invIA * rnA * lambda);
+            bodyB.transform.position += unitB * (joint.ratio * lambda * constraint.invMassB);
+            bodyB.transform.rotation.angle = wrapAngle(bodyB.transform.rotation.angle + constraint.invIB * rnB * lambda);
             break;
         }
 

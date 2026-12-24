@@ -217,6 +217,67 @@ bool rayBox(const Box3& box, const Vec3& origin, const Vec3& direction, Scalar m
     return true;
 }
 
+/// 射线 vs 凸多面体（局部空间）：凸包是"一堆半空间的交"，逐面做 slab 取最晚进入。
+/// 进入面的外法线就是那个面的平面法线，正好是我们要的接触法线。
+bool rayHull(const ConvexHull3& hull, const Vec3& origin, const Vec3& direction, Scalar maxDistance, Scalar& t,
+             Vec3& normal)
+{
+    if (!hull.isValid())
+    {
+        return false;
+    }
+
+    Scalar tEnter = Scalar(0);
+    Scalar tExit = maxDistance;
+    int enterFace = -1;
+
+    for (int face = 0; face < hull.faceCount; ++face)
+    {
+        const Vec3& faceNormal = hull.faceNormals[face];
+        const Scalar offset = hull.faceOffsets[face];
+        const Scalar distance = dot(faceNormal, origin) - offset;
+        const Scalar denominator = dot(faceNormal, direction);
+
+        if (std::fabs(denominator) <= kEpsilon)
+        {
+            if (distance > Scalar(0))
+            {
+                return false; // 平行于该面且在面外
+            }
+            continue;
+        }
+
+        const Scalar crossing = -distance / denominator;
+        if (denominator < Scalar(0))
+        {
+            // 由外向内穿过这个面
+            if (crossing > tEnter)
+            {
+                tEnter = crossing;
+                enterFace = face;
+            }
+        }
+        else
+        {
+            tExit = std::min(tExit, crossing);
+        }
+
+        if (tEnter > tExit)
+        {
+            return false;
+        }
+    }
+
+    if (enterFace < 0)
+    {
+        return false; // 起点在体内，按"从内部出发不产生命中面"处理
+    }
+
+    t = tEnter;
+    normal = hull.faceNormals[enterFace];
+    return true;
+}
+
 } // namespace
 
 bool rayCastAabb(const Aabb3& aabb, const Vec3& origin, const Vec3& direction, Scalar maxDistance, Scalar& tEnter)
@@ -290,6 +351,13 @@ bool rayCastShape(const Shape3& shape, const Transform3& transform, const Ray3& 
 
     case ShapeType3::Capsule:
         if (!rayCapsule(shape.capsule, localOrigin, localDirection, ray.maxDistance, t))
+        {
+            return false;
+        }
+        break;
+
+    case ShapeType3::Hull:
+        if (!rayHull(shape.hull, localOrigin, localDirection, ray.maxDistance, t, localNormal))
         {
             return false;
         }

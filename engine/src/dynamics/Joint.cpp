@@ -34,6 +34,9 @@ JointHandle JointSet2::create(const JointDef2& def)
     slot.joint.motorSpeed = def.motorSpeed;
     slot.joint.motorForce = def.motorForce;
     slot.joint.collideConnected = def.collideConnected;
+    slot.joint.groundAnchorA = def.groundAnchorA;
+    slot.joint.groundAnchorB = def.groundAnchorB;
+    slot.joint.ratio = def.ratio;
     slot.joint.id = index;
     slot.joint.alive = true;
     slot.alive = true;

@@ -1,5 +1,6 @@
 #include "cryo/collision3/Shape3.h"
 
+#include <algorithm>
 #include <cmath>
 
 #include "cryo/core/Scalar.h"
@@ -40,6 +41,31 @@ Shape3 Shape3::makeCapsule(Scalar radius, Scalar halfHeight)
     return shape;
 }
 
+Shape3 Shape3::makeHull(const Vec3* points, int pointCount)
+{
+    Shape3 shape;
+    shape.type = ShapeType3::Hull;
+    if (!shape.hull.build(points, pointCount))
+    {
+        shape.type = ShapeType3::Sphere;
+        shape.sphere.radius = Scalar(kEpsilon);
+    }
+    return shape;
+}
+
+Shape3 Shape3::makeHullCylinder(int sideCount, Scalar radius, Scalar halfHeight)
+{
+    Shape3 shape;
+    shape.type = ShapeType3::Hull;
+    shape.hull = ConvexHull3::cylinder(sideCount, radius, halfHeight);
+    if (!shape.hull.isValid())
+    {
+        shape.type = ShapeType3::Sphere;
+        shape.sphere.radius = Scalar(kEpsilon);
+    }
+    return shape;
+}
+
 bool Shape3::isValid() const
 {
     switch (type)
@@ -51,6 +77,8 @@ bool Shape3::isValid() const
                    box.halfExtents[2] > Scalar(0);
         case ShapeType3::Capsule:
             return capsule.radius > Scalar(0);
+        case ShapeType3::Hull:
+            return hull.isValid();
     }
     return false;
 }
@@ -87,6 +115,9 @@ Vec3 Shape3::support(const Vec3& dir) const
             }
             return end + dir * (capsule.radius / len);
         }
+
+        case ShapeType3::Hull:
+            return hull.support(dir);
     }
     return Vec3::zero();
 }
@@ -101,6 +132,8 @@ Scalar Shape3::boundingRadius() const
             return length(box.halfExtents);
         case ShapeType3::Capsule:
             return capsule.halfHeight + capsule.radius;
+        case ShapeType3::Hull:
+            return hull.boundRadius;
     }
     return Scalar(0);
 }
@@ -115,6 +148,8 @@ Scalar Shape3::minHalfExtent() const
             return minComponent(box.halfExtents);
         case ShapeType3::Capsule:
             return capsule.radius;
+        case ShapeType3::Hull:
+            return hull.minHalfExtent;
     }
     return Scalar(0);
 }
@@ -129,6 +164,8 @@ Scalar Shape3::coreRadius() const
             return Scalar(0);
         case ShapeType3::Capsule:
             return capsule.radius;
+        case ShapeType3::Hull:
+            return Scalar(0);
     }
     return Scalar(0);
 }
@@ -167,6 +204,23 @@ Aabb3 computeAabb(const Shape3& shape, const Transform3& transform)
             const Vec3 hi(transform.position[0] + std::fabs(axis[0]) + r,
                           transform.position[1] + std::fabs(axis[1]) + r,
                           transform.position[2] + std::fabs(axis[2]) + r);
+            return Aabb3(lo, hi);
+        }
+
+        case ShapeType3::Hull:
+        {
+            // 顶点最多 24 个，直接逐个变换取极值，比"OBB 包住再算"紧得多
+            Vec3 lo = transform.transformPoint(shape.hull.vertices[0]);
+            Vec3 hi = lo;
+            for (int i = 1; i < shape.hull.vertexCount; ++i)
+            {
+                const Vec3 world = transform.transformPoint(shape.hull.vertices[i]);
+                for (int axis = 0; axis < 3; ++axis)
+                {
+                    lo[axis] = std::min(lo[axis], world[axis]);
+                    hi[axis] = std::max(hi[axis], world[axis]);
+                }
+            }
             return Aabb3(lo, hi);
         }
     }
@@ -212,6 +266,16 @@ MassData3 computeMass(const Shape3& shape, Scalar density)
                                    Scalar(2) * (hemisphereOwn + hemisphereMass * distanceFromAxis * distanceFromAxis);
 
             data.localInertia = Inertia3::fromDiagonal(Vec3(lateral, axial, lateral));
+            return data;
+        }
+
+        case ShapeType3::Hull:
+        {
+            // 体积与惯量张量在 build 时就算好了：unitInertia 是"密度 1 且质量 1"的张量，
+            // 所以实际惯量 = unitInertia · 质量
+            MassData3 data;
+            data.mass = shape.hull.volume * density;
+            data.localInertia = Inertia3::fromLocalTensor(shape.hull.unitInertia * data.mass);
             return data;
         }
     }

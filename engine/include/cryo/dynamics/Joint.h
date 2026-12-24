@@ -13,7 +13,8 @@ enum class JointType : std::uint8_t
     Distance,  ///< 保持两锚点距离（刚性杆）
     Revolute,  ///< 铰链：两锚点重合，允许相对转动
     Prismatic, ///< 滑轨：允许沿轴滑动，锁死垂直方向与相对转动
-    Weld       ///< 焊接：完全锁死相对位姿
+    Weld,      ///< 焊接：完全锁死相对位姿
+    Pulley     ///< 滑轮：两侧绳长按 ratio 加权之和守恒
 };
 
 struct JointHandle
@@ -65,6 +66,11 @@ struct JointDef2
     /// 被关节连起来的两块是否还互相碰撞。默认否：它们本来就贴着，算接触只会互相顶开。
     bool collideConnected{false};
 
+    /// Pulley 的两个固定端（世界坐标）与两侧绳长比。
+    Vec2 groundAnchorA{};
+    Vec2 groundAnchorB{};
+    Scalar ratio{1};
+
     JointDef2& setBodies(BodyHandle a, BodyHandle b)
     {
         bodyA = a;
@@ -106,6 +112,16 @@ struct JointDef2
         motorForce = maxForce;
         return *this;
     }
+
+    /// 设置 Pulley 的两个固定端与绳长比：|anchorA - groundAnchorA| + ratio·|anchorB - groundAnchorB| 守恒。
+    /// 目标绳长在创建时按当时的位姿取，所以 length 不用手填。
+    JointDef2& setPulley(const Vec2& groundA, const Vec2& groundB, Scalar ratioValue)
+    {
+        groundAnchorA = groundA;
+        groundAnchorB = groundB;
+        ratio = ratioValue;
+        return *this;
+    }
 };
 
 /// 关节运行时状态。
@@ -135,6 +151,11 @@ struct Joint2
 
     /// 被关节连起来的两块是否还互相碰撞（默认 false，见 JointDef2）。
     bool collideConnected{false};
+
+    /// Pulley 的两个固定端（世界坐标）与两侧绳长比。
+    Vec2 groundAnchorA{};
+    Vec2 groundAnchorB{};
+    Scalar ratio{1};
 
     /// 累积冲量。语义按关节类型分配，见 JointSolver 里的行定义。
     Scalar impulse0{0};

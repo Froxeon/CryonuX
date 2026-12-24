@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cmath>
+
 #include "cryo/collision3/ConvexCollide.h"
 #include "cryo/core/Scalar.h"
 
@@ -87,6 +89,49 @@ inline void closestSegmentSegment(const Vec3& p1, const Vec3& q1, const Vec3& p2
     {
         t = Scalar(1);
         s = clamp((b - c) / a, Scalar(0), Scalar(1));
+    }
+}
+
+/// 把共面的顶点按"从 normal 正侧看过去逆时针"排序（原地）。
+/// 凸包构建（求面多边形）和窄相面裁剪（取支撑面）用同一份，保证两处的绕向约定一致。
+inline void orderPolygon(Vec3* points, int count, const Vec3& normal)
+{
+    if (count < 3)
+    {
+        return;
+    }
+    const Vec3 helper =
+        std::fabs(normal[1]) < Scalar(0.9) ? Vec3(Scalar(0), Scalar(1), Scalar(0)) : Vec3(Scalar(1), Scalar(0), Scalar(0));
+    const Vec3 axisU = normalized(cross(helper, normal));
+    const Vec3 axisV = cross(normal, axisU);
+
+    Vec3 center = Vec3::zero();
+    for (int i = 0; i < count; ++i)
+    {
+        center = center + points[i];
+    }
+    center = center * (Scalar(1) / Scalar(count));
+
+    Scalar angles[32]{};
+    for (int i = 0; i < count && i < 32; ++i)
+    {
+        const Vec3 offset = points[i] - center;
+        angles[i] = std::atan2(dot(offset, axisV), dot(offset, axisU));
+    }
+
+    for (int i = 1; i < count; ++i)
+    {
+        const Scalar angle = angles[i];
+        const Vec3 point = points[i];
+        int j = i - 1;
+        while (j >= 0 && angles[j] > angle)
+        {
+            angles[j + 1] = angles[j];
+            points[j + 1] = points[j];
+            --j;
+        }
+        angles[j + 1] = angle;
+        points[j + 1] = point;
     }
 }
 

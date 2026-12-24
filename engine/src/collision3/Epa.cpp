@@ -454,11 +454,19 @@ ConvexContact collideConvex(const Shape3& a, const Transform3& ta, const Shape3&
         return detail3::makeContact(normal, -radius, ta.position + normal * radiusA, tb.position - normal * radiusB);
     }
 
+    // EPA 只保证法线沿最小穿透轴，符号取决于多面体朝向；用两侧支撑点把"a → b"定下来，
+    // 否则对称形状相撞时法线会偶尔反向，把物体吸进去。
+    Vec3 normal = epa.normal;
+    if (dot(normal, detail3::coreSupport(b, tb, normal) - detail3::coreSupport(a, ta, normal)) < Scalar(0))
+    {
+        normal = -normal;
+    }
+
     // 锚点取两表面点中点，深度全部记在 separation 上（与 2D 口径一致）
-    const Vec3 surfaceA = detail3::coreSupport(a, ta, -epa.normal) + epa.normal * radiusA;
-    const Vec3 surfaceB = detail3::coreSupport(b, tb, epa.normal) - epa.normal * radiusB;
+    const Vec3 surfaceA = detail3::coreSupport(a, ta, -normal) + normal * radiusA;
+    const Vec3 surfaceB = detail3::coreSupport(b, tb, normal) - normal * radiusB;
     const Vec3 midpoint = (surfaceA + surfaceB) * Scalar(0.5);
-    return detail3::makeContact(epa.normal, -(epa.depth + radius), midpoint, midpoint);
+    return detail3::makeContact(normal, -(epa.depth + radius), midpoint, midpoint);
 }
 
 } // namespace cryo

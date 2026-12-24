@@ -30,7 +30,7 @@ constexpr int kWindowHeight = 720;
 constexpr Scalar kPixelsPerMeter = Scalar(62);
 constexpr int kOriginScreenX = kWindowWidth / 2;
 constexpr int kGroundMargin = 120;
-constexpr int kDemoCount = 6;
+constexpr int kDemoCount = 7;
 
 int toScreenX(Scalar x)
 {
@@ -43,7 +43,7 @@ int toScreenY(Scalar y)
 }
 
 const char* kDemoNames[kDemoCount] = {"box stack (sleeping)", "pyramid", "friction ramp", "restitution balls",
-                                      "joint chain", "CCD bullet"};
+                                      "joint chain", "CCD bullet", "pulley"};
 
 struct Item
 {
@@ -92,8 +92,11 @@ public:
         case 5:
             buildJointChain();
             break;
-        default:
+        case 6:
             buildCcdBullet();
+            break;
+        default:
+            buildPulley();
             break;
         }
     }
@@ -317,8 +320,34 @@ private:
         m_scene->getBody(slow)->linearVelocity = Vec2(Scalar(8), Scalar(0));
     }
 
-    void drawShape(HDC dc, const Item& item, const cryo::Body2& body) const;
-    void drawContacts(HDC dc) const;
+    /// 滑轮：两只立柱当滑轮，左右各吊一块方块。左块重一倍（更宽），所以左降右升，直到右块撞到立柱。
+    void buildPulley()
+    {
+        addGround(Scalar(8));
+
+        const Scalar anchorY = Scalar(7.6);
+        const Scalar leftX = Scalar(-2.6);
+        const Scalar rightX = Scalar(2.6);
+
+        addShape(Vec2(leftX, anchorY), Scalar(0), cryo::Shape::makeBox(Scalar(0.18), Scalar(0.18)),
+                 cryo::BodyType::Static, Scalar(0), Scalar(0), Scalar(0.6), Scalar(0), RGB(80, 90, 108));
+
+        addShape(Vec2(rightX, anchorY), Scalar(0), cryo::Shape::makeBox(Scalar(0.18), Scalar(0.18)),
+                 cryo::BodyType::Static, Scalar(0), Scalar(0), Scalar(0.6), Scalar(0), RGB(80, 90, 108));
+
+        const cryo::BodyHandle leftBox = addBox(Vec2(leftX, Scalar(4.2)), Scalar(0), Scalar(0.42), Scalar(0.42),
+                                                Scalar(0.5), Scalar(0), RGB(120, 200, 140));
+        const cryo::BodyHandle rightBox = addBox(Vec2(rightX, Scalar(2.9)), Scalar(0), Scalar(0.3), Scalar(0.3),
+                                                 Scalar(0.5), Scalar(0), RGB(230, 150, 200));
+
+        cryo::JointDef2 def;
+        def.type = cryo::JointType::Pulley;
+        def.setBodies(leftBox, rightBox);
+        def.setPulley(Vec2(leftX, anchorY), Vec2(rightX, anchorY), Scalar(1));
+        m_joints.push_back(m_scene->addJoint(def));
+    }
+
+    void drawShape(HDC dc, const Item& item, const cryo::Body2& body) const;    void drawContacts(HDC dc) const;
     void drawJoints(HDC dc) const;
 
     std::unique_ptr<cryo::Scene2> m_scene;
@@ -420,6 +449,24 @@ void Lab::drawJoints(HDC dc) const
         const Vec2 pointA = bodyA->transform.transformPoint(joint->localAnchorA);
         const Vec2 pointB = bodyB->transform.transformPoint(joint->localAnchorB);
 
+        if (joint->type == cryo::JointType::Pulley)
+        {
+            // 滑轮：两根绳各自从固定端连到悬挂体，固定端画个滑轮圈
+            const int groundAx = toScreenX(joint->groundAnchorA.data[0]);
+            const int groundAy = toScreenY(joint->groundAnchorA.data[1]);
+            const int groundBx = toScreenX(joint->groundAnchorB.data[0]);
+            const int groundBy = toScreenY(joint->groundAnchorB.data[1]);
+
+            MoveToEx(dc, groundAx, groundAy, nullptr);
+            LineTo(dc, toScreenX(pointA.data[0]), toScreenY(pointA.data[1]));
+            MoveToEx(dc, groundBx, groundBy, nullptr);
+            LineTo(dc, toScreenX(pointB.data[0]), toScreenY(pointB.data[1]));
+
+            Ellipse(dc, groundAx - 6, groundAy - 6, groundAx + 6, groundAy + 6);
+            Ellipse(dc, groundBx - 6, groundBy - 6, groundBx + 6, groundBy + 6);
+            continue;
+        }
+
         MoveToEx(dc, toScreenX(pointA.data[0]), toScreenY(pointA.data[1]), nullptr);
         LineTo(dc, toScreenX(pointB.data[0]), toScreenY(pointB.data[1]));
 
@@ -485,7 +532,7 @@ void Lab::draw(HDC dc)
     SetTextColor(dc, RGB(150, 160, 176));
     TextOutA(dc, 16, 54, buffer, static_cast<int>(std::strlen(buffer)));
 
-    const char* hint = "1-6: switch demo   Space: pause   S: single step   R: reset   Esc: quit";
+    const char* hint = "1-7: switch demo   Space: pause   S: single step   R: reset   Esc: quit";
     SetTextColor(dc, RGB(110, 118, 132));
     TextOutA(dc, 16, kWindowHeight - 28, hint, static_cast<int>(std::strlen(hint)));
 }

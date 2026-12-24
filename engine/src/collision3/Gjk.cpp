@@ -28,6 +28,13 @@ Vec3 coreSupport(const Shape3& shape, const Transform3& transform, const Vec3& d
             const Vec3 local = transform.inverseTransformVector(direction);
             return transform.transformPoint(shape.support(local));
         }
+
+        case ShapeType3::Hull:
+        {
+            // 凸包的"骨架"就是它自己（coreRadius 为 0），支撑点直接取顶点
+            const Vec3 local = transform.inverseTransformVector(direction);
+            return transform.transformPoint(shape.hull.support(local));
+        }
     }
     return transform.position;
 }

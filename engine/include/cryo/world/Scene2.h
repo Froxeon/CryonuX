@@ -100,9 +100,15 @@ public:
     const Body2* getBody(BodyHandle handle) const { return m_world.getBody(handle); }
 
     /// 建关节。两端刚体会被唤醒：新关节第一帧就要参与求解。
+    /// Pulley 的目标绳长一律按创建时刻的位姿取，def.length 不参与。
     JointHandle addJoint(const JointDef2& def)
     {
-        const JointHandle handle = m_jointSet.create(def);
+        JointDef2 resolved = def;
+        if (def.type == JointType::Pulley)
+        {
+            resolved.length = capturePulleyLength(def);
+        }
+        const JointHandle handle = m_jointSet.create(resolved);
         wakeBody(def.bodyA);
         wakeBody(def.bodyB);
         rebuildJointFilter();
@@ -241,6 +247,20 @@ private:
 
     /// 按最快动态刚落体算这一帧要切几段（至少 1）。
     int computeCcdSubSteps(Scalar h) const;
+
+    /// Pulley 的目标绳长按创建时刻的位姿取：|pA-gA| + ratio·|pB-gB|。
+    Scalar capturePulleyLength(const JointDef2& def) const
+    {
+        const Body2* bodyA = m_world.getBody(def.bodyA);
+        const Body2* bodyB = m_world.getBody(def.bodyB);
+        if (bodyA == nullptr || bodyB == nullptr)
+        {
+            return def.length;
+        }
+        const Vec2 pointA = bodyA->transform.transformPoint(def.localAnchorA);
+        const Vec2 pointB = bodyB->transform.transformPoint(def.localAnchorB);
+        return length(pointA - def.groundAnchorA) + def.ratio * length(pointB - def.groundAnchorB);
+    }
 
     static std::uint64_t pairKey(std::uint32_t slotA, std::uint32_t slotB)
     {

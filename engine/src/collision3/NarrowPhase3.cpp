@@ -1,5 +1,6 @@
 #include "cryo/collision3/NarrowPhase3.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 
@@ -279,6 +280,283 @@ bool boxBox(const Shape3& a, const Transform3& ta, const Shape3& b, const Transf
     return true;
 }
 
+/// 取"朝 worldNormal 方向的那个面"的顶点（世界系，绕 worldNormal 逆时针排好）。
+/// 盒给 4 个角，凸包给该支撑平面上的全部顶点；球/胶囊没有平面，返回 0 走单点路径。
+int gatherSupportFace(const Shape3& shape, const Transform3& transform, const Vec3& worldNormal, Vec3* output)
+{
+    Vec3 localVertices[ConvexHull3::kMaxVertices];
+    int localCount = 0;
+    Scalar tolerance = Scalar(0);
+
+    if (shape.type == ShapeType3::Hull)
+    {
+        localCount = shape.hull.vertexCount;
+        for (int i = 0; i < localCount; ++i)
+        {
+            localVertices[i] = shape.hull.vertices[i];
+        }
+        tolerance = std::max(Scalar(1e-4), shape.hull.boundRadius * Scalar(1e-4));
+    }
+    else if (shape.type == ShapeType3::Box)
+    {
+        const Vec3& h = shape.box.halfExtents;
+        int index = 0;
+        for (int sx = -1; sx <= 1; sx += 2)
+        {
+            for (int sy = -1; sy <= 1; sy += 2)
+            {
+                for (int sz = -1; sz <= 1; sz += 2)
+                {
+                    localVertices[index++] =
+                        Vec3(Scalar(sx) * h[0], Scalar(sy) * h[1], Scalar(sz) * h[2]);
+                }
+            }
+        }
+        localCount = 8;
+        tolerance = std::max(Scalar(1e-4), maxComponent(h) * Scalar(1e-4));
+    }
+    else
+    {
+        return 0;
+    }
+
+    Vec3 worldVertices[ConvexHull3::kMaxVertices];
+    Scalar projections[ConvexHull3::kMaxVertices];
+    Scalar maxProjection = -Scalar(1e30);
+    for (int i = 0; i < localCount; ++i)
+    {
+        worldVertices[i] = transform.transformPoint(localVertices[i]);
+        projections[i] = dot(worldVertices[i], worldNormal);
+        maxProjection = std::max(maxProjection, projections[i]);
+    }
+
+    int gathered = 0;
+    for (int i = 0; i < localCount; ++i)
+    {
+        if (maxProjection - projections[i] <= tolerance)
+        {
+            output[gathered++] = worldVertices[i];
+        }
+    }
+    detail3::orderPolygon(output, gathered, worldNormal);
+    return gathered;
+}
+
+/// 把形状摊成"顶点表 + 面法线表"（世界系）。凸包直接用存档的支撑平面，
+/// 盒用 8 个角和 6 根轴；球/胶囊没有平面，不属于多面体路径。
+struct Polyhedron
+{
+    Vec3 vertices[ConvexHull3::kMaxVertices]{};
+    int vertexCount{0};
+    Vec3 normals[ConvexHull3::kMaxFaces + 6]{};
+    int normalCount{0};
+    Vec3 center{};
+};
+
+bool collectPolyhedron(const Shape3& shape, const Transform3& transform, Polyhedron& polyhedron)
+{
+    polyhedron.vertexCount = 0;
+    polyhedron.normalCount = 0;
+    polyhedron.center = transform.position;
+
+    if (shape.type == ShapeType3::Hull)
+    {
+        for (int i = 0; i < shape.hull.vertexCount; ++i)
+        {
+            polyhedron.vertices[i] = transform.transformPoint(shape.hull.vertices[i]);
+        }
+        polyhedron.vertexCount = shape.hull.vertexCount;
+        for (int i = 0; i < shape.hull.faceCount; ++i)
+        {
+            polyhedron.normals[i] = transform.rotation.rotate(shape.hull.faceNormals[i]);
+        }
+        polyhedron.normalCount = shape.hull.faceCount;
+        return true;
+    }
+
+    if (shape.type == ShapeType3::Box)
+    {
+        const Vec3& h = shape.box.halfExtents;
+        int index = 0;
+        for (int sx = -1; sx <= 1; sx += 2)
+        {
+            for (int sy = -1; sy <= 1; sy += 2)
+            {
+                for (int sz = -1; sz <= 1; sz += 2)
+                {
+                    polyhedron.vertices[index++] =
+                        transform.transformPoint(Vec3(Scalar(sx) * h[0], Scalar(sy) * h[1], Scalar(sz) * h[2]));
+                }
+            }
+        }
+        polyhedron.vertexCount = 8;
+        for (int axis = 0; axis < 3; ++axis)
+        {
+            const Vec3 world = transform.rotation.rotate(Vec3::axis(axis));
+            polyhedron.normals[polyhedron.normalCount++] = world;
+            polyhedron.normals[polyhedron.normalCount++] = -world;
+        }
+        return true;
+    }
+
+    return false;
+}
+
+/// 两个多面体的面法线 SAT：取重叠最浅的那根面法线当接触方向。
+/// 不去碰 EPA——EPA 对"大静态盒 vs 小凸包"这种尺度差会给出错方向和错深度，
+/// 而凸包的支撑平面本来就是现成的，直接投影比修 EPA 稳。
+bool polyhedronContactAxis(const Shape3& a, const Transform3& ta, const Shape3& b, const Transform3& tb,
+                           Scalar margin, Vec3& normal, Scalar& overlap)
+{
+    Polyhedron polyA;
+    Polyhedron polyB;
+    if (!collectPolyhedron(a, ta, polyA) || !collectPolyhedron(b, tb, polyB))
+    {
+        return false;
+    }
+
+    Scalar minA = Scalar(0);
+    Scalar maxA = Scalar(0);
+    Scalar minB = Scalar(0);
+    Scalar maxB = Scalar(0);
+
+    Scalar bestOverlap = Scalar(1e30);
+    Vec3 bestAxis = Vec3(Scalar(0), Scalar(1), Scalar(0));
+
+    for (int side = 0; side < 2; ++side)
+    {
+        const Polyhedron& source = side == 0 ? polyA : polyB;
+        for (int i = 0; i < source.normalCount; ++i)
+        {
+            const Vec3& axis = source.normals[i];
+            minA = maxA = dot(polyA.vertices[0], axis);
+            for (int v = 1; v < polyA.vertexCount; ++v)
+            {
+                const Scalar projection = dot(polyA.vertices[v], axis);
+                minA = std::min(minA, projection);
+                maxA = std::max(maxA, projection);
+            }
+            minB = maxB = dot(polyB.vertices[0], axis);
+            for (int v = 1; v < polyB.vertexCount; ++v)
+            {
+                const Scalar projection = dot(polyB.vertices[v], axis);
+                minB = std::min(minB, projection);
+                maxB = std::max(maxB, projection);
+            }
+
+            const Scalar axisOverlap = std::min(maxA, maxB) - std::max(minA, minB);
+            if (axisOverlap < -margin)
+            {
+                return false; // 找到分离轴
+            }
+            if (axisOverlap < bestOverlap)
+            {
+                bestOverlap = axisOverlap;
+                bestAxis = axis;
+            }
+        }
+    }
+
+    const Vec3 centerDelta = polyB.center - polyA.center;
+    normal = dot(bestAxis, centerDelta) >= Scalar(0) ? bestAxis : -bestAxis;
+    overlap = bestOverlap;
+    return true;
+}
+
+/// 两个多面体的面裁剪流形：参考面（顶点更多的一侧）的侧平面把入射面裁掉，
+/// 剩下的点各自算间距。盒-凸包、凸包-凸包都走这里，凸包之间的堆叠才不会"不倒翁"。
+bool polyhedronFaceManifold(const Shape3& a, const Transform3& ta, const Shape3& b, const Transform3& tb,
+                            const Vec3& axis, Scalar margin, Manifold3& manifold)
+{
+    constexpr int kMaxFaceVertices = ConvexHull3::kMaxVertices;
+
+    Vec3 faceA[kMaxFaceVertices];
+    Vec3 faceB[kMaxFaceVertices];
+    // 各自取"朝向对方"的那个面：A 的面朝 +axis，B 的面朝 -axis
+    const int countA = gatherSupportFace(a, ta, axis, faceA);
+    const int countB = gatherSupportFace(b, tb, -axis, faceB);
+    if (countA < 3 || countB < 3)
+    {
+        return false;
+    }
+
+    const bool refIsA = countA >= countB;
+    const Vec3* referenceFace = refIsA ? faceA : faceB;
+    const int referenceCount = refIsA ? countA : countB;
+    const Vec3* incidentFace = refIsA ? faceB : faceA;
+    int incidentCount = refIsA ? countB : countA;
+    const Vec3 referenceNormal = refIsA ? axis : -axis; // 参考面外法线，指向对方
+    const Scalar referenceOffset = dot(referenceNormal, referenceFace[0]);
+
+    // 参考面每条边配一个侧平面，把入射面裁到参考面的脚印范围内
+    constexpr int kMaxClipVertices = ConvexHull3::kMaxVertices + 1;
+    Vec3 polygon[kMaxClipVertices];
+    Vec3 buffer[kMaxClipVertices];
+    for (int i = 0; i < incidentCount; ++i)
+    {
+        polygon[i] = incidentFace[i];
+    }
+
+    // 参考面的形心用来判每条边的侧平面朝哪边（拿顶点当参照会落在平面上，判不出内外）
+    Vec3 referenceCenter = Vec3::zero();
+    for (int i = 0; i < referenceCount; ++i)
+    {
+        referenceCenter = referenceCenter + referenceFace[i];
+    }
+    referenceCenter = referenceCenter * (Scalar(1) / Scalar(referenceCount));
+    for (int i = 0; i < referenceCount; ++i)
+    {
+        const Vec3& current = referenceFace[i];
+        const Vec3& next = referenceFace[(i + 1) % referenceCount];
+        Vec3 sideNormal = cross(next - current, referenceNormal);
+        const Scalar sideLength = length(sideNormal);
+        if (sideLength <= Scalar(1e-6))
+        {
+            continue;
+        }
+        sideNormal = sideNormal * (Scalar(1) / sideLength);
+        Scalar sideOffset = dot(sideNormal, current);
+        if (dot(sideNormal, referenceCenter) > sideOffset)
+        {
+            sideNormal = -sideNormal;
+            sideOffset = -sideOffset;
+        }
+
+        incidentCount = clipPolygon(polygon, incidentCount, sideNormal, sideOffset, buffer);
+        if (incidentCount == 0)
+        {
+            return false;
+        }
+        for (int j = 0; j < incidentCount; ++j)
+        {
+            polygon[j] = buffer[j];
+        }
+    }
+
+    manifold.normal = axis;
+    manifold.pointCount = 0;
+    for (int i = 0; i < incidentCount && manifold.pointCount < Manifold3::kMaxPoints; ++i)
+    {
+        const Scalar separation = dot(referenceNormal, polygon[i]) - referenceOffset;
+        if (separation > margin)
+        {
+            continue;
+        }
+
+        const Vec3 referencePoint = polygon[i] - referenceNormal * separation;
+        const Vec3 anchorA = refIsA ? referencePoint : polygon[i];
+        const Vec3 anchorB = refIsA ? polygon[i] : referencePoint;
+
+        ContactPoint3& point = manifold.points[manifold.pointCount];
+        point.localAnchorA = ta.inverseTransformPoint(anchorA);
+        point.localAnchorB = tb.inverseTransformPoint(anchorB);
+        point.separation = separation;
+        point.feature = (static_cast<std::uint32_t>(refIsA ? 1 : 0) << 16) | static_cast<std::uint32_t>(i);
+        ++manifold.pointCount;
+    }
+    return manifold.pointCount > 0;
+}
+
 } // namespace
 
 Manifold3 collide3(const Shape3& a, const Transform3& ta, const Shape3& b, const Transform3& tb, Scalar margin)
@@ -291,6 +569,35 @@ Manifold3 collide3(const Shape3& a, const Transform3& ta, const Shape3& b, const
         {
             return Manifold3{};
         }
+        return manifold;
+    }
+
+    // 凸包参与的配对走自己的面法线 SAT + 面裁剪：盒-盒那套只对盒成立，
+    // 而 EPA 在大静态盒和小凸包的尺度差下会给出反向法线。
+    if (a.type == ShapeType3::Hull || b.type == ShapeType3::Hull)
+    {
+        Vec3 axis = Vec3(Scalar(0), Scalar(1), Scalar(0));
+        Scalar overlap = Scalar(0);
+        if (!polyhedronContactAxis(a, ta, b, tb, margin, axis, overlap))
+        {
+            return Manifold3{};
+        }
+        if (polyhedronFaceManifold(a, ta, b, tb, axis, margin, manifold))
+        {
+            return manifold;
+        }
+
+        // 棱-棱这类退化接触：单一支撑点，法线用 SAT 给的方向（不依赖 EPA）
+        const Vec3 pointA = a.support(ta.inverseTransformVector(axis));
+        const Vec3 pointB = b.support(tb.inverseTransformVector(-axis));
+        const Vec3 worldA = ta.transformPoint(pointA);
+        const Vec3 worldB = tb.transformPoint(pointB);
+        manifold.normal = axis;
+        manifold.pointCount = 1;
+        manifold.points[0].localAnchorA = pointA;
+        manifold.points[0].localAnchorB = pointB;
+        manifold.points[0].separation = dot(worldB - worldA, axis);
+        manifold.points[0].feature = 0;
         return manifold;
     }
 

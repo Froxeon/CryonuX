@@ -2,6 +2,7 @@
 
 #include <cstdint>
 
+#include "cryo/collision3/ConvexHull3.h"
 #include "cryo/dynamics/MassData.h"
 #include "cryo/dynamics/MassProperties.h"
 #include "cryo/math/Aabb.h"
@@ -17,7 +18,8 @@ enum class ShapeType3 : std::uint8_t
 {
     Sphere,
     Box,
-    Capsule
+    Capsule,
+    Hull
 };
 
 /// 球（局部原点即质心）。
@@ -40,23 +42,28 @@ struct Capsule3
     Scalar halfHeight{Scalar(0.5)}; ///< 圆柱段半高，半球端不计入
 };
 
-/// 3D 形状容器（类型标签 + 三块空间，无虚函数）。
+/// 3D 形状容器（类型标签 + 四块空间，无虚函数）。
 struct Shape3
 {
     ShapeType3 type{ShapeType3::Sphere};
     Sphere3 sphere{};
     Box3 box{};
     Capsule3 capsule{};
+    ConvexHull3 hull{};
 
     static Shape3 makeSphere(Scalar radius);
     static Shape3 makeBox(const Vec3& halfExtents);
     static Shape3 makeBox(Scalar halfX, Scalar halfY, Scalar halfZ);
     static Shape3 makeCapsule(Scalar radius, Scalar halfHeight);
+    /// 由点集求凸包；构建失败（点数不足 / 退化 / 超上限）时返回的 shape 无效。
+    static Shape3 makeHull(const Vec3* points, int pointCount);
+    /// 棱柱近似圆柱，适合车轮、滚筒这类会滚的零件。
+    static Shape3 makeHullCylinder(int sideCount, Scalar radius, Scalar halfHeight);
 
     bool isValid() const;
 
     /// 局部支撑函数：沿 dir（不必单位化）取得最远的点。
-    /// 三种形状都有闭式解，不需要遍历顶点。
+    /// 球 / 盒 / 胶囊有闭式解；凸包遍历顶点（≤ 24 个）。
     Vec3 support(const Vec3& dir) const;
 
     /// 相对局部原点的包围球半径。
