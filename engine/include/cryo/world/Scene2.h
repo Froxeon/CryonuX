@@ -100,7 +100,7 @@ public:
     const Body2* getBody(BodyHandle handle) const { return m_world.getBody(handle); }
 
     /// 建关节。两端刚体会被唤醒：新关节第一帧就要参与求解。
-    /// Pulley 的目标绳长一律按创建时刻的位姿取，def.length 不参与。
+    /// Pulley 的目标绳长、Gear 的目标转角组合、RackPinion 的两侧零位一律按创建时刻的位姿取。
     JointHandle addJoint(const JointDef2& def)
     {
         JointDef2 resolved = def;
@@ -108,7 +108,35 @@ public:
         {
             resolved.length = capturePulleyLength(def);
         }
+        else if (def.type == JointType::Gear)
+        {
+            resolved.referenceAngle = captureGearAngle(def);
+        }
+        else if (def.type == JointType::RackPinion)
+        {
+            // 齿条的零位是创建时刻 A 的位置（之后沿轴位移从这个点算起），
+            // 齿轮的零位角就是创建时刻 B 的转角，两者都只能在这里取。
+            const Body2* bodyA = m_world.getBody(def.bodyA);
+            const Body2* bodyB = m_world.getBody(def.bodyB);
+            if (bodyA != nullptr && bodyB != nullptr)
+            {
+                resolved.groundAnchorA = bodyA->transform.position;
+                resolved.referenceAngle = bodyB->transform.rotation.angle;
+            }
+        }
         const JointHandle handle = m_jointSet.create(resolved);
+        // 相位的起点就等于创建时刻的转角：装载快照时这里会被存档值覆盖。
+        if (def.type == JointType::Gear || def.type == JointType::RackPinion)
+        {
+            const Body2* bodyA = m_world.getBody(def.bodyA);
+            const Body2* bodyB = m_world.getBody(def.bodyB);
+            Joint2* joint = m_jointSet.get(handle);
+            if (bodyA != nullptr && bodyB != nullptr && joint != nullptr)
+            {
+                joint->phaseA = bodyA->transform.rotation.angle;
+                joint->phaseB = bodyB->transform.rotation.angle;
+            }
+        }
         wakeBody(def.bodyA);
         wakeBody(def.bodyB);
         rebuildJointFilter();
@@ -260,6 +288,18 @@ private:
         const Vec2 pointA = bodyA->transform.transformPoint(def.localAnchorA);
         const Vec2 pointB = bodyB->transform.transformPoint(def.localAnchorB);
         return length(pointA - def.groundAnchorA) + def.ratio * length(pointB - def.groundAnchorB);
+    }
+
+    /// Gear 的目标转角组合按创建时刻的位姿取：θB - ratio·θA。
+    Scalar captureGearAngle(const JointDef2& def) const
+    {
+        const Body2* bodyA = m_world.getBody(def.bodyA);
+        const Body2* bodyB = m_world.getBody(def.bodyB);
+        if (bodyA == nullptr || bodyB == nullptr)
+        {
+            return def.referenceAngle;
+        }
+        return bodyB->transform.rotation.angle - def.ratio * bodyA->transform.rotation.angle;
     }
 
     static std::uint64_t pairKey(std::uint32_t slotA, std::uint32_t slotB)

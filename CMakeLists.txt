@@ -5,7 +5,7 @@ project(Cryonux
     DESCRIPTION "Cryonux - dimension-generic 2D/3D rigid body physics engine"
     LANGUAGES CXX)
 
-set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
@@ -30,6 +30,10 @@ include(CMakePackageConfigHelpers)
 add_library(cryo_math INTERFACE)
 add_library(cryo::math ALIAS cryo_math)
 set_target_properties(cryo_math PROPERTIES EXPORT_NAME math)
+
+# 语言标准跟着包走：使用方链接 cryo::engine 时自动按 C++23 编译，
+# 不必自己去对齐 CMAKE_CXX_STANDARD。
+target_compile_features(cryo_math INTERFACE cxx_std_23)
 
 target_include_directories(cryo_math INTERFACE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/engine/include>

@@ -1,6 +1,6 @@
 # Cryonux
 
-C++20 刚体物理引擎，同时支持 2D 与 3D，零第三方依赖。
+C++23 刚体物理引擎，同时支持 2D 与 3D，零第三方依赖。
 
 不做两套引擎，而是**一套数值内核 + 维度特化**：数学层按维度参数化（`Vec<N>`、`Mat<N>`、`Rotation<N>`、`Angular<N>`、`Inertia<N>`、`Transform<N>`、`Body<N>`），
 动力学、约束求解、建岛与并行在两种维度上共用同一套算法骨架，只在"零件"上按 `N` 分支——2D 用 `BroadPhase` / `collide` / `ContactSolver` / `Scene2`，
@@ -19,11 +19,13 @@ C++20 刚体物理引擎，同时支持 2D 与 3D，零第三方依赖。
 
 ## 快速开始
 
+需要 CMake ≥ 3.25 与 C++23 编译器（MSVC 19.4x+ / GCC 13+ / Clang 17+）。
+
 ```powershell
 cmake -S . -B build\vs2026 --preset vs2026
 cmake --build build\vs2026 --config RelWithDebInfo --parallel
 
-# 单元测试（282 条）
+# 单元测试（299 条）
 .\build\vs2026\tests\RelWithDebInfo\cryo_tests.exe
 
 # 场景基准 + 预算判定
@@ -138,6 +140,54 @@ pulley2.setPulley(cryo::Vec2(-2.6, 7.6), cryo::Vec2(2.6, 7.6), cryo::Scalar(1));
 scene.addJoint(pulley2);
 ```
 
+2D 的齿轮是一行角向约束，`θB - ratio·θA` 守恒，也就是 `ωB = ratio·ωA`；啮合齿轮取负的传动比：
+
+```cpp
+cryo::JointDef2 mesh;
+mesh.type = cryo::JointType::Gear;
+mesh.setBodies(leftGear, rightGear).setGear(cryo::Scalar(-1));  // 等径反相；-2 就是对方转两倍
+scene.addJoint(mesh);
+```
+
+齿轮不做接触，两块之间由关节登记成"不碰撞配对"，所以轮齿不会真的互相顶开；目标值（`θB - ratio·θA`）在创建时按位姿取并进快照，装载后沿用存档值。
+
+2D 的齿条-齿轮同义，只是少一根轴（平面内只有一个转动自由度）：
+
+```cpp
+cryo::JointDef2 rack2;
+rack2.type = cryo::JointType::RackPinion;
+rack2.setBodies(rackBody, pinionBody).setRackPinion(cryo::Scalar(0.4));  // 半径 m/rad，A 沿 localAxisA 滑
+scene.addJoint(rack2);
+```
+
+2D 的齿轮与齿条-齿轮都维护一份**连续相位**（`Joint2::phaseA/phaseB`）：每步把刚体的绕回角度按"离相位最近的那一圈"续上，所以传过 `±π` 也不会打结，几圈之后齿条行程与轮转弧长仍然对得上。相位与零位一并进快照。
+
+3D 的齿轮不做"引用两个铰链"的多体约束，而是两体 + 各自一根局部轴 + 一圈相位：`C = 相位B - ratio·相位A`，等价于两根传动轴同步转动：
+
+```cpp
+cryo::JointDef3 mesh3;
+mesh3.type = cryo::JointType3::Gear;
+mesh3.setBodies(driveShaft, drivenShaft)
+     .setGear(cryo::Vec3(0, 0, 1), cryo::Vec3(0, 0, 1), cryo::Scalar(-1));  // 两根轴各写自己的局部系
+scene.addJoint(mesh3);
+```
+
+相位是"相对创建时刻姿态、绕自身轴"的连续转角：四元数只能给出穿过 `±π` 会翻面的一圈角度，所以每个子步把新转角按"与上一步的差落在 `(-π, π]` 内"解卷绕再累加，60/120 Hz 下每步转角远小于 π，长时间自转也不会打结。相位、两侧零位姿态和 `localAxisB` 都进快照。
+
+齿条-齿轮是唯一一种"一半平移、一半角向"的混合行：A 沿自身轴滑、B 绕自身轴转，位移与转角按半径耦合（弧长守恒）：
+
+```cpp
+cryo::JointDef3 rack;
+rack.type = cryo::JointType3::RackPinion;
+rack.setBodies(rackBody, pinionBody)                       // A 是齿条，B 是齿轮
+    .setRackPinion(cryo::Vec3(1, 0, 0),                    // 齿条轴（A 的局部系）
+                   cryo::Vec3(0, 0, 1),                    // 齿轮轴（B 的局部系）
+                   cryo::Scalar(0.4));                     // 齿轮半径（m/rad）
+scene.addJoint(rack);
+```
+
+齿条的零位取创建时刻 A 的位置，齿轮的零位角取创建时刻 B 的转角，两者都不用手填；齿条那一侧只有平移 Jacobian（不加力臂，按质心位移量算），齿轮那一侧只有角 Jacobian，有效质量把两项加在一起。
+
 3D 除了球/盒/胶囊，还有通用凸多面体；顶点表在构造时就转成"支撑平面表"，运行期只查平面不查拓扑：
 
 ```cpp
@@ -210,7 +260,7 @@ scene3.loadSnapshot(blob.data(), blob.size());   // 读回后仿真逐位继续
 ## 测试与基准
 
 ```powershell
-# 四个配置全部为 282 条用例
+# 四个配置全部为 299 条用例
 .\build\vs2026\tests\RelWithDebInfo\cryo_tests.exe
 .\build\vs2026\tests\Debug\cryo_tests.exe
 .\build\gcc_tests.exe            # GCC float
@@ -252,24 +302,170 @@ ctest -C RelWithDebInfo -L perf --output-on-failure
 | `[` `]` | 调生成尺寸 |
 | `P` / `N` | 暂停 / 单步 |
 | `G` / `E` / `C` / `R` | 关重力 / 爆炸 / 清空动态体 / 重置场景 |
-| `T` / `V` / `U` | 生成布娃娃 / 生成车辆 / 生成滑轮组 |
+| `T` / `V` / `U` / `K` / `L` | 生成布娃娃 / 生成车辆 / 生成滑轮组 / 生成齿轮传动 / 生成齿条传动 |
 | `F11` / `H` / `Esc` | 全屏 / 帮助 / 退出 |
 
-`--shot <路径> --seconds N --camera "yaw,pitch,distance" --demo ragdoll|vehicle|both|pulley [--stats]` 可离屏出图，用于无窗口截图与回归对比。
+`--shot <路径> --seconds N --camera "yaw,pitch,distance" --demo ragdoll|vehicle|both|pulley|gears|rack [--stats]` 可离屏出图，用于无窗口截图与回归对比。
 
-## 安装与使用方
+## 在外部项目中使用
+
+前提：C++23 编译器（MSVC 19.4x+ / GCC 13+ / Clang 17+）与 CMake ≥ 3.25。引擎头文件按 C++23 编译，`cryo::engine` 把 `cxx_std_23` 作为接口要求一起导出，使用方不必自己对 `CMAKE_CXX_STANDARD`。
+
+### 一、装一份 SDK
 
 ```powershell
-cmake --install build\vs2026 --config RelWithDebInfo --prefix build\stage
+cmake -S . -B build\vs2026 --preset vs2026
+cmake --build build\vs2026 --config RelWithDebInfo --parallel
+cmake --install build\vs2026 --config RelWithDebInfo --prefix C:\SDK\Cryonux\0.1.0
 ```
+
+装出来的结构：
+
+```
+C:\SDK\Cryonux\0.1.0\
+  include\cryo\...                     # 全部公开头文件，入口是 cryo\cryonux.h
+  lib\cryo_engine.lib                  # 静态库（GCC/Clang 下是 libcryo_engine.a）
+  lib\cmake\Cryonux\CryonuxConfig.cmake # find_package 的入口，连同 Targets / Version 文件
+  share\doc\Cryonux\                   # README 与 LICENSE
+```
+
+`cryo::math` 是纯头文件目标，不产出 `.lib`，只随包导出 include 路径与标量宏。
+
+单精度和双精度是两个 ABI 不兼容的包，各自装一个前缀，不要装进同一目录：
+
+```powershell
+cmake -S . -B build\double -G "Visual Studio 18 2026" -A x64 -DCRYO_DOUBLE_PRECISION=ON
+cmake --build build\double --config RelWithDebInfo --parallel
+cmake --install build\double --config RelWithDebInfo --prefix C:\SDK\Cryonux\0.1.0-double
+```
+
+静态库没有跨工具链的 ABI：MSVC 编出来的 `.lib` 不能用 MinGW/Clang 链接（反之亦然），混编会得到一堆 `undefined reference`。用哪套工具链，就用它从头编一份包。
+
+### 二、find_package（推荐）
 
 ```cmake
+cmake_minimum_required(VERSION 3.25)
+project(my_game LANGUAGES CXX)
+
 find_package(Cryonux 0.1 CONFIG REQUIRED)
-target_link_libraries(app PRIVATE cryo::engine)
+
+add_executable(my_game main.cpp)
+target_link_libraries(my_game PRIVATE cryo::engine)
 ```
 
-`cmake/package-test/` 是一个使用方冒烟工程：只 `find_package` + 只 include 伞形头，跑 2D/3D 各 120 帧并打印接触数。
-标量类型随包传递（`Cryonux_SCALAR_TYPE`），double 安装出来的包，使用方拿到的就是 double。
+```powershell
+cmake -S . -B build -DCMAKE_PREFIX_PATH=C:\SDK\Cryonux\0.1.0
+cmake --build build --config Release
+```
+
+`cryo::engine` 会传递 `cryo::math`、include 目录、`Threads::Threads`、`cxx_std_23` 和 `CRYO_DOUBLE_PRECISION`（仅双精度包），所以使用方一行 `target_link_libraries` 就够，不用写任何 `-I` 或 `-D`。
+
+`CryonuxConfig.cmake` 里额外写了 `Cryonux_SCALAR_TYPE`（`float` / `double`），需要时可在使用方工程里做断言，防止把两套包混链：
+
+```cmake
+if(Cryonux_SCALAR_TYPE STREQUAL "double")
+    message(STATUS "linking Cryonux double-precision package")
+endif()
+```
+
+### 三、完整的使用方程序
+
+```cpp
+#include <cstdint>
+#include <cstdio>
+#include <vector>
+
+#include <cryo/cryonux.h>
+
+using namespace cryo;
+
+int main()
+{
+    Scene3 scene;
+    scene.setThreadCount(4);
+
+    BodyDef3 ground;
+    ground.setType(BodyType::Static).setPosition(Vec3(Scalar(0), Scalar(-0.5), Scalar(0)));
+    scene.setShape(scene.createBody(ground), Shape3::makeBox(Vec3(Scalar(8), Scalar(0.5), Scalar(8))));
+
+    const Shape3 boxShape = Shape3::makeBox(Scalar(0.5), Scalar(0.5), Scalar(0.5));
+    BodyDef3 box;
+    box.setType(BodyType::Dynamic)
+        .setPosition(Vec3(Scalar(0), Scalar(1.2), Scalar(0)))
+        .setMassData(computeMass(boxShape, Scalar(400)))
+        .setMaterial(Scalar(0.6), Scalar(0));
+    const BodyHandle boxHandle = scene.createBody(box);
+    scene.setShape(boxHandle, boxShape);
+
+    for (int i = 0; i < 300; ++i)
+    {
+        scene.step(Scalar(1.0) / Scalar(60));
+    }
+
+    const Vec3 position = scene.worldPosition(boxHandle);
+    std::printf("box y = %.4f  contacts = %d\n", static_cast<double>(position[1]), scene.stats().contactPoints);
+
+    std::vector<std::uint8_t> blob;
+    scene.saveSnapshot(blob);   // 存档，下次装载后轨迹逐位继续
+    std::printf("snapshot bytes = %zu\n", blob.size());
+}
+```
+
+只需要 `#include <cryo/cryonux.h>` 这一个头；各子系统也可以单独包含（`cryo/math/Vec.h`、`cryo/world/Scene3.h` 等），伞形头只是为了省事。`Vec2` / `Vec3` 的份量用 `operator[]` 取（`[0]` / `[1]` / `[2]`），上面这段在 `RelWithDebInfo` 下输出：
+
+```
+box y = 0.4950  contacts = 4
+snapshot bytes = 326
+```
+
+盒心停在 0.495 而不是半高 0.5，差的那 5 mm 就是接触余量。
+
+### 四、不用 CMake 的裸链接
+
+靠三个东西：include 目录、静态库、可选的标量宏。
+
+```powershell
+# MSVC（/std:c++latest 就是 C++23，MSVC 没有 /std:c++23）
+cl /std:c++latest /EHsc /I C:\SDK\Cryonux\0.1.0\include main.cpp C:\SDK\Cryonux\0.1.0\lib\cryo_engine.lib
+
+# GCC / Clang
+g++ -std=c++23 -O2 -I C:/SDK/Cryonux/0.1.0/include main.cpp -L C:/SDK/Cryonux/0.1.0/lib -lcryo_engine -pthread
+```
+
+用的是双精度包时，编译使用方代码必须同时加 `/DCRYO_DOUBLE_PRECISION`（GCC 下 `-DCRYO_DOUBLE_PRECISION`）：这个宏决定头文件里 `cryo::Scalar` 的宽度，漏了就是编译期 ODR 不一致，症状是链接能过、运行算错。引擎内部自带线程池，除 `pthread` / `Threads` 之外没有其它外部依赖，也没有需要部署的运行时 DLL。
+
+### 五、把源码作为子目录内嵌
+
+不想装包、只想跟着仓库一起走时：
+
+```cmake
+set(CRYO_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(CRYO_BUILD_BENCHMARKS OFF CACHE BOOL "" FORCE)
+set(CRYO_BUILD_APPS OFF CACHE BOOL "" FORCE)
+set(CRYO_INSTALL OFF CACHE BOOL "" FORCE)
+
+add_subdirectory(third_party/Cryonux)
+target_link_libraries(my_game PRIVATE cryo::engine)
+```
+
+四个 `OFF` 只是关掉引擎自己的测试、基准、沙盒和安装规则；标量类型仍由 `CRYO_DOUBLE_PRECISION` 控制，整个工程必须取同一个值。
+
+### 六、跑一遍冒烟工程验证
+
+`cmake/package-test/` 是一个独立的"使用方"工程：不引用源码树，只 `find_package`、只 include 伞形头，2D/3D 各跑 120 帧并校验标量类型：
+
+```powershell
+cmake -S cmake\package-test -B build\pkgtest -DCMAKE_PREFIX_PATH=H:\Programming\Projects\CppProject\Cryonux\build\stage
+cmake --build build\pkgtest --config RelWithDebInfo
+.\build\pkgtest\RelWithDebInfo\package_smoke.exe
+```
+
+期望输出（返回 0 即头文件、静态库、标量定义全对得上）：
+
+```
+Cryonux 0.1.0 (float)
+2D contacts=2  3D contacts=4
+```
 
 ## 目录结构
 
@@ -278,8 +474,8 @@ engine/include/cryo/      公开头文件（core / math / collision / collision3
 engine/src/               实现
 apps/sandbox2d|sandbox3d  交互式沙盒
 apps/collision_lab        碰撞调试实验室（逐对几何可视化）
-apps/solver_lab           求解器实验室（收敛过程可视化，Demo 7 是 2D 滑轮）
-tests/                    单元测试（282 条）
+apps/solver_lab           求解器实验室（收敛过程可视化，Demo 7 是 2D 滑轮、Demo 8 是 2D 齿轮传动、Demo 9 是 2D 齿条传动）
+tests/                    单元测试（299 条）
 benchmarks/               场景基准与性能预算
 cmake/                    警示选项、包配置、使用方冒烟工程
 ```
@@ -301,6 +497,9 @@ cmake/                    警示选项、包配置、使用方冒烟工程
 | 十一 | 3D 通用凸多面体形状：支撑平面式凸包、质量属性、面裁剪流形、射线与快照 | 完成 |
 | 十二 | 3D 滑轮关节：两侧绳长加权守恒、B 侧独立方向的不对称约束行、固定端与绳长比入档 | 完成 |
 | 十三 | 2D 滑轮关节：同名同义的 `setPulley`、手填 Jacobian 的单行约束、固定端与比值入档、求解器实验室 Demo 7 | 完成 |
+| 十四 | 2D 齿轮关节：`θB - ratio·θA` 守恒的一行角向约束、传动比与目标值入档、求解器实验室 Demo 8 | 完成 |
+| 十五 | 3D 齿轮关节：两体各带局部轴、相位解卷绕的 `phaseB - ratio·phaseA` 约束、相位与零位姿态入档、沙盒 `K` 键传动演示 | 完成 |
+| 十六 | 齿条-齿轮关节（2D/3D）：平移 + 角向的混合约束行、按弧长守恒、齿条零位与齿轮零位角入档、2D 齿轮改用连续相位、求解器实验室 Demo 9 与沙盒 `L` 键 | 完成 |
 
 ## 变更记录
 

@@ -130,6 +130,9 @@ void Scene2::saveSnapshot(std::vector<std::uint8_t>& out) const
         writer.vec2(joint.groundAnchorA);
         writer.vec2(joint.groundAnchorB);
         writer.scalar(joint.ratio);
+        // 连续相位：齿轮与齿条-齿轮靠它跨圈比较转角，不存的话装载后会在 ±π 处打结
+        writer.scalar(joint.phaseA);
+        writer.scalar(joint.phaseB);
         // 预热冲量：不存的话，装载后的第一步从零冲量开始解，轨迹会和存档前分叉
         writer.scalar(joint.impulse0);
         writer.scalar(joint.impulse1);
@@ -293,6 +296,8 @@ bool Scene2::loadSnapshot(const std::uint8_t* data, std::size_t size)
         Scalar impulse1 = 0;
         Scalar impulse2 = 0;
         Scalar impulse3 = 0;
+        Scalar phaseA = 0;
+        Scalar phaseB = 0;
         JointDef2 def;
         if (!reader.u8(type) || !reader.u32(indexA) || !reader.u32(generationA) || !reader.u32(indexB) ||
             !reader.u32(generationB) || !reader.vec2(def.localAnchorA) || !reader.vec2(def.localAnchorB) ||
@@ -300,7 +305,8 @@ bool Scene2::loadSnapshot(const std::uint8_t* data, std::size_t size)
             !reader.u8(enableLimit) || !reader.scalar(def.lowerLimit) || !reader.scalar(def.upperLimit) ||
             !reader.u8(enableMotor) || !reader.scalar(def.motorSpeed) || !reader.scalar(def.motorForce) ||
             !reader.u8(collideConnected) || !reader.vec2(def.groundAnchorA) || !reader.vec2(def.groundAnchorB) ||
-            !reader.scalar(def.ratio) || !reader.scalar(impulse0) || !reader.scalar(impulse1) ||
+            !reader.scalar(def.ratio) || !reader.scalar(phaseA) || !reader.scalar(phaseB) ||
+            !reader.scalar(impulse0) || !reader.scalar(impulse1) ||
             !reader.scalar(impulse2) || !reader.scalar(impulse3))
         {
             return false;
@@ -315,6 +321,11 @@ bool Scene2::loadSnapshot(const std::uint8_t* data, std::size_t size)
         Joint2* joint = m_jointSet.get(jointHandle);
         if (joint != nullptr)
         {
+            // addJoint 会把零位与相位按重建后的位姿重取一遍，这里还原成存档里的值才能逐位一致。
+            joint->referenceAngle = def.referenceAngle;
+            joint->groundAnchorA = def.groundAnchorA;
+            joint->phaseA = phaseA;
+            joint->phaseB = phaseB;
             joint->impulse0 = impulse0;
             joint->impulse1 = impulse1;
             joint->impulse2 = impulse2;

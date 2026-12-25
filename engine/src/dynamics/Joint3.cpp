@@ -24,6 +24,7 @@ void initJoint(Joint3& joint, const JointDef3& def)
     joint.localAnchorB = def.localAnchorB;
     joint.length = def.length;
     joint.localAxisA = normalizeAxis(def.localAxisA);
+    joint.localAxisB = normalizeAxis(def.localAxisB);
     joint.enableLimit = def.enableLimit;
     joint.lowerLimit = def.lowerLimit;
     joint.upperLimit = def.upperLimit;
@@ -34,6 +35,10 @@ void initJoint(Joint3& joint, const JointDef3& def)
     joint.groundAnchorA = def.groundAnchorA;
     joint.groundAnchorB = def.groundAnchorB;
     joint.ratio = def.ratio;
+    joint.phaseA = Scalar(0);
+    joint.phaseB = Scalar(0);
+    joint.gearReferenceA = Rotation3{};
+    joint.gearReferenceB = Rotation3{};
     joint.collideConnected = def.collideConnected;
     joint.impulse = Vec3::zero();
     joint.angularImpulse = Vec3::zero();

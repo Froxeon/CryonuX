@@ -62,8 +62,13 @@ private:
         /// 行是否对 A/B 对称：为 true 时 directionB 恒等于 direction，
         /// 速度与有效质量走老写法（浮点结果与没加滑轮时逐位相同）。
         bool symmetric{true};
+        /// A 侧方向，只给不对称的角向行（齿轮）用：等值角向行 A 侧恒为 -direction。
+        Vec3 directionA{};
         /// 角向行只改角速度（相对转动被锁），平移行同时经力臂耦合到角速度。
         bool angular{false};
+        /// 混合行（齿条-齿轮）：一端平移、另一端角向，Jacobian 由 buildRackRow 直接填好，
+        /// 有效质量要同时算上 B 侧平移项与 A 侧角向项。
+        bool mixed{false};
         /// 写回口径：平移行 → Joint3::impulse[slot]，角向行 → Joint3::angularImpulse[slot]。
         /// 限位行与马达行是每帧现算的单边/受限行，slot 为 -1，不写回也不预热。
         int slot{-1};
@@ -109,6 +114,22 @@ private:
     /// 滑轮行：C = |anchorA - groundA| + ratio·|anchorB - groundB|。
     /// 两侧方向不同，所以自己填 direction / directionB，再交给 refreshRow 算有效质量。
     static void buildPulleyRow(Constraint& constraint, Row& row);
+
+    /// 齿轮行：A 侧 directionA = -ratio·worldAxisA、B 侧 direction = worldAxisB。
+    static void buildGearRow(Constraint& constraint, Row& row);
+
+    /// 齿轮的相位：把"相对参考姿态绕轴的转角"解卷绕成连续值，顺带更新上一相位。
+    static Scalar gearPhase(const Body3& body, const Rotation3& reference, const Vec3& localAxis, Scalar& previous);
+
+    /// 齿轮的约束误差：phaseB - ratio·phaseA（两侧相位各自按当前姿态刷新）。
+    static Scalar gearError(Constraint& constraint);
+
+    /// 齿条-齿轮行：A 沿自身轴平移、B 绕自身轴自转，两者按齿轮半径耦合。
+    /// 这是唯一一种"一半平移一半角向"的行，jv/jw 由这里直接填，不走 refreshRow 的分支。
+    static void buildRackRow(Constraint& constraint, Row& row);
+
+    /// 齿条的约束误差：沿轴位移 - 半径·齿轮相位（顺带把齿轮相位刷新到当前姿态）。
+    static Scalar rackError(Constraint& constraint);
 
     /// 点约束里"力臂 r 沿 direction 的角向有效质量"，写法刻意与阶段五一致，
     /// 这样 Distance/Spherical 的浮点结果逐位不变（确定性指纹不用重录）。

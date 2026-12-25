@@ -209,6 +209,32 @@ JointHandle Scene3::addJoint(const JointDef3& def)
         }
     }
 
+    // Gear 的相位零位就是创建时刻的姿态：两侧各自记一份参考姿态，相位从 0 起算。
+    if (resolved.type == JointType3::Gear)
+    {
+        const Body3* bodyA = m_world.getBody(resolved.bodyA);
+        const Body3* bodyB = m_world.getBody(resolved.bodyB);
+        Joint3* joint = m_jointSet.get(handle);
+        if (bodyA != nullptr && bodyB != nullptr && joint != nullptr)
+        {
+            joint->gearReferenceA = bodyA->transform.rotation;
+            joint->gearReferenceB = bodyB->transform.rotation;
+        }
+    }
+
+    // RackPinion 的零位：齿条取创建时刻的位置（沿轴位移从 0 算起），齿轮取创建时刻的姿态。
+    if (resolved.type == JointType3::RackPinion)
+    {
+        const Body3* bodyA = m_world.getBody(resolved.bodyA);
+        const Body3* bodyB = m_world.getBody(resolved.bodyB);
+        Joint3* joint = m_jointSet.get(handle);
+        if (bodyA != nullptr && bodyB != nullptr && joint != nullptr)
+        {
+            joint->groundAnchorA = bodyA->transform.position;
+            joint->gearReferenceB = bodyB->transform.rotation;
+        }
+    }
+
     wakeBody(resolved.bodyA);
     wakeBody(resolved.bodyB);
     rebuildJointFilter();

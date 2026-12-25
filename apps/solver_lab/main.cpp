@@ -30,7 +30,7 @@ constexpr int kWindowHeight = 720;
 constexpr Scalar kPixelsPerMeter = Scalar(62);
 constexpr int kOriginScreenX = kWindowWidth / 2;
 constexpr int kGroundMargin = 120;
-constexpr int kDemoCount = 7;
+constexpr int kDemoCount = 9;
 
 int toScreenX(Scalar x)
 {
@@ -43,7 +43,7 @@ int toScreenY(Scalar y)
 }
 
 const char* kDemoNames[kDemoCount] = {"box stack (sleeping)", "pyramid", "friction ramp", "restitution balls",
-                                      "joint chain", "CCD bullet", "pulley"};
+                                      "joint chain", "CCD bullet", "pulley", "gear train", "rack and pinion"};
 
 struct Item
 {
@@ -95,8 +95,14 @@ public:
         case 6:
             buildCcdBullet();
             break;
-        default:
+        case 7:
             buildPulley();
+            break;
+        case 8:
+            buildGearTrain();
+            break;
+        default:
+            buildRackPinion();
             break;
         }
     }
@@ -347,6 +353,96 @@ private:
         m_joints.push_back(m_scene->addJoint(def));
     }
 
+    /// 齿轮：两只等径齿轮各由铰链钉在静态轴承上，左边加马达驱动，右边被齿轮约束反相带动。
+    /// 两轮之间用 collideConnected = false 的齿轮关节连起来，所以轮齿不会真的相撞。
+    void buildGearTrain()
+    {
+        addGround(Scalar(8));
+
+        const Scalar radius = Scalar(1.0);
+        const Scalar centerY = Scalar(4.4);
+        const Scalar leftX = Scalar(-1.05);
+        const Scalar rightX = Scalar(1.05);
+
+        addShape(Vec2(leftX, centerY), Scalar(0), cryo::Shape::makeBox(Scalar(0.12), Scalar(0.12)),
+                 cryo::BodyType::Static, Scalar(0), Scalar(0), Scalar(0.6), Scalar(0), RGB(80, 90, 108));
+        const cryo::BodyHandle leftBearing = m_items.back().body;
+
+        addShape(Vec2(rightX, centerY), Scalar(0), cryo::Shape::makeBox(Scalar(0.12), Scalar(0.12)),
+                 cryo::BodyType::Static, Scalar(0), Scalar(0), Scalar(0.6), Scalar(0), RGB(80, 90, 108));
+        const cryo::BodyHandle rightBearing = m_items.back().body;
+
+        const cryo::BodyHandle leftGear =
+            addBall(Vec2(leftX, centerY), radius, Scalar(0.5), Scalar(0), RGB(120, 190, 230));
+        const cryo::BodyHandle rightGear =
+            addBall(Vec2(rightX, centerY), radius, Scalar(0.5), Scalar(0), RGB(235, 180, 90));
+
+        cryo::JointDef2 pinLeft;
+        pinLeft.type = cryo::JointType::Revolute;
+        pinLeft.setBodies(leftBearing, leftGear);
+        pinLeft.setAnchors(Vec2(Scalar(0), Scalar(0)), Vec2(Scalar(0), Scalar(0)));
+        pinLeft.setMotor(Scalar(3), Scalar(400));
+        m_joints.push_back(m_scene->addJoint(pinLeft));
+
+        cryo::JointDef2 pinRight;
+        pinRight.type = cryo::JointType::Revolute;
+        pinRight.setBodies(rightBearing, rightGear);
+        pinRight.setAnchors(Vec2(Scalar(0), Scalar(0)), Vec2(Scalar(0), Scalar(0)));
+        m_joints.push_back(m_scene->addJoint(pinRight));
+
+        cryo::JointDef2 mesh;
+        mesh.type = cryo::JointType::Gear;
+        mesh.setBodies(leftGear, rightGear).setGear(Scalar(-1));
+        m_joints.push_back(m_scene->addJoint(mesh));
+    }
+
+    /// 齿条-齿轮：齿轮被铰链钉在静态轴承上带马达，齿条被滑轨按住只能沿 X 滑，
+    /// 两者用 RackPinion 连起来：齿轮一转，齿条就按"半径 · 转角"平移。
+    void buildRackPinion()
+    {
+        addGround(Scalar(8));
+
+        const Scalar radius = Scalar(0.8);
+        const Scalar pinionY = Scalar(5.4);
+        const Scalar rackY = pinionY - radius - Scalar(0.12);
+
+        addShape(Vec2(Scalar(0), pinionY), Scalar(0), cryo::Shape::makeBox(Scalar(0.12), Scalar(0.12)),
+                 cryo::BodyType::Static, Scalar(0), Scalar(0), Scalar(0.6), Scalar(0), RGB(80, 90, 108));
+        const cryo::BodyHandle bearing = m_items.back().body;
+
+        const cryo::BodyHandle gear = addBall(Vec2(Scalar(0), pinionY), radius, Scalar(0.6), Scalar(0),
+                                             RGB(235, 180, 90));
+
+        const cryo::BodyHandle rack = addBox(Vec2(Scalar(0), rackY), Scalar(0), Scalar(1.8), Scalar(0.12),
+                                             Scalar(0.6), Scalar(0), RGB(120, 190, 230));
+
+        // 导轨是一根薄静态条，和齿条同位置：两者由滑轨关节登记成"不碰撞配对"，所以不会互相顶开
+        addShape(Vec2(Scalar(0), rackY), Scalar(0), cryo::Shape::makeBox(Scalar(1.9), Scalar(0.02)),
+                 cryo::BodyType::Static, Scalar(0), Scalar(0), Scalar(0.2), Scalar(0), RGB(70, 78, 94));
+        const cryo::BodyHandle rail = m_items.back().body;
+
+        cryo::JointDef2 pin;
+        pin.type = cryo::JointType::Revolute;
+        pin.setBodies(bearing, gear);
+        pin.setAnchors(Vec2(Scalar(0), Scalar(0)), Vec2(Scalar(0), Scalar(0)));
+        pin.setMotor(Scalar(3), Scalar(400));
+        m_joints.push_back(m_scene->addJoint(pin));
+
+        cryo::JointDef2 slide;
+        slide.type = cryo::JointType::Prismatic;
+        slide.setBodies(rack, rail);
+        slide.setAnchors(Vec2(Scalar(0), Scalar(0)), Vec2(Scalar(0), Scalar(0)));
+        slide.setAxis(Vec2(Scalar(1), Scalar(0)));
+        // 行程给到导轨端头，齿条滑到尽头就停住，不会一路滑出画面
+        slide.setLimit(Scalar(-1.2), Scalar(1.2));
+        m_joints.push_back(m_scene->addJoint(slide));
+
+        cryo::JointDef2 mesh;
+        mesh.type = cryo::JointType::RackPinion;
+        mesh.setBodies(rack, gear).setRackPinion(radius);
+        m_joints.push_back(m_scene->addJoint(mesh));
+    }
+
     void drawShape(HDC dc, const Item& item, const cryo::Body2& body) const;    void drawContacts(HDC dc) const;
     void drawJoints(HDC dc) const;
 
@@ -467,6 +563,29 @@ void Lab::drawJoints(HDC dc) const
             continue;
         }
 
+        if (joint->type == cryo::JointType::Gear)
+        {
+            // 齿轮：两轮圆心连一条线表示"啮合"，不再从锚点画
+            const Vec2 centerA = bodyA->transform.position;
+            const Vec2 centerB = bodyB->transform.position;
+            MoveToEx(dc, toScreenX(centerA.data[0]), toScreenY(centerA.data[1]), nullptr);
+            LineTo(dc, toScreenX(centerB.data[0]), toScreenY(centerB.data[1]));
+            continue;
+        }
+
+        if (joint->type == cryo::JointType::RackPinion)
+        {
+            // 齿条-齿轮：从齿轮圆心朝齿条拉一条法线，表示"齿条压在轮上"
+            const Vec2 centerB = bodyB->transform.position;
+            const Vec2 rackCenter = bodyA->transform.position;
+            MoveToEx(dc, toScreenX(centerB.data[0]), toScreenY(centerB.data[1]), nullptr);
+            LineTo(dc, toScreenX(rackCenter.data[0]), toScreenY(rackCenter.data[1]));
+            const int cx = toScreenX(centerB.data[0]);
+            const int cy = toScreenY(centerB.data[1]);
+            Ellipse(dc, cx - 4, cy - 4, cx + 4, cy + 4);
+            continue;
+        }
+
         MoveToEx(dc, toScreenX(pointA.data[0]), toScreenY(pointA.data[1]), nullptr);
         LineTo(dc, toScreenX(pointB.data[0]), toScreenY(pointB.data[1]));
 
@@ -532,7 +651,7 @@ void Lab::draw(HDC dc)
     SetTextColor(dc, RGB(150, 160, 176));
     TextOutA(dc, 16, 54, buffer, static_cast<int>(std::strlen(buffer)));
 
-    const char* hint = "1-7: switch demo   Space: pause   S: single step   R: reset   Esc: quit";
+    const char* hint = "1-9: switch demo   Space: pause   S: single step   R: reset   Esc: quit";
     SetTextColor(dc, RGB(110, 118, 132));
     TextOutA(dc, 16, kWindowHeight - 28, hint, static_cast<int>(std::strlen(hint)));
 }

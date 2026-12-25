@@ -21,6 +21,12 @@ Scalar clampValue(Scalar value, Scalar lower, Scalar upper)
     return std::max(lower, std::min(upper, value));
 }
 
+/// 把刚体的绕回角度（-π, π] 接着上一相位续上：单步转角远小于 π，所以"离相位最近的那一圈"就是对的。
+Scalar unwrapPhase(Scalar phase, Scalar wrapped)
+{
+    return phase + wrapAngle(wrapped - phase);
+}
+
 } // namespace
 
 Scalar JointSolver::effectiveMass(const Constraint& constraint,
@@ -313,6 +319,56 @@ void JointSolver::buildRows(Constraint& constraint, Scalar h)
         constraint.rowCount = 1;
         break;
     }
+
+    case JointType::Gear:
+    {
+        // 一行角向约束：θB - ratio·θA 守恒，jw 两支按传动比分到两侧。
+        // 相位先接着上一帧续上：转角在 ±π 处会绕回，只有连续相位才能跨圈比较。
+        Joint2* state = constraint.joint;
+        state->phaseA = unwrapPhase(state->phaseA, constraint.bodyA->transform.rotation.angle);
+        state->phaseB = unwrapPhase(state->phaseB, constraint.bodyB->transform.rotation.angle);
+
+        Row& row = constraint.rows[0];
+        row = Row{};
+        row.jwA = -joint.ratio;
+        row.jwB = Scalar(1);
+        row.mass = effectiveMass(constraint, row.jvA, row.jvB, row.jwA, row.jwB);
+        row.lower = -kBig;
+        row.upper = kBig;
+        row.bias = Scalar(0);
+        row.impulse = joint.impulse0;
+        row.warmStart = true;
+        constraint.rowCount = 1;
+        break;
+    }
+
+    case JointType::RackPinion:
+    {
+        // 一行混合约束：齿条沿轴平移、齿轮自转，位移 = 半径·转角。
+        // Jacobian：齿条侧 jvA = 轴向单位向量，齿轮侧 jwB = -半径。
+        Joint2* state = constraint.joint;
+        state->phaseB = unwrapPhase(state->phaseB, constraint.bodyB->transform.rotation.angle);
+
+        const Vec2 axis = constraint.bodyA->transform.transformVector(joint.localAxisA);
+        const Scalar axisLength = length(axis);
+        const Vec2 unit = axisLength > Scalar(kEpsilon) ? axis / axisLength : Vec2(Scalar(1), Scalar(0));
+        constraint.axis = unit;
+
+        Row& row = constraint.rows[0];
+        row = Row{};
+        row.jvA = unit;
+        row.jvB = Vec2::zero();
+        row.jwA = Scalar(0);
+        row.jwB = -joint.ratio;
+        row.mass = effectiveMass(constraint, row.jvA, row.jvB, row.jwA, row.jwB);
+        row.lower = -kBig;
+        row.upper = kBig;
+        row.bias = Scalar(0);
+        row.impulse = joint.impulse0;
+        row.warmStart = true;
+        constraint.rowCount = 1;
+        break;
+    }
     }
 }
 
@@ -449,6 +505,58 @@ void JointSolver::solvePositionsOnce(const JointConfig& config)
             bodyA.transform.rotation.angle = wrapAngle(bodyA.transform.rotation.angle + constraint.invIA * rnA * lambda);
             bodyB.transform.position += unitB * (joint.ratio * lambda * constraint.invMassB);
             bodyB.transform.rotation.angle = wrapAngle(bodyB.transform.rotation.angle + constraint.invIB * rnB * lambda);
+            break;
+        }
+
+        case JointType::Gear:
+        {
+            // 转角组合的误差不能绕回（ratio 不一定是 ±1），用连续相位算原始差并夹到最大修正量
+            Joint2* state = constraint.joint;
+            state->phaseA = unwrapPhase(state->phaseA, bodyA.transform.rotation.angle);
+            state->phaseB = unwrapPhase(state->phaseB, bodyB.transform.rotation.angle);
+            const Scalar error = clampValue(state->phaseB - joint.ratio * state->phaseA - joint.referenceAngle,
+                                            -maxCorrection, maxCorrection);
+            if (std::fabs(error) <= Scalar(kEpsilon))
+            {
+                continue;
+            }
+
+            const Scalar k = constraint.invIA * joint.ratio * joint.ratio + constraint.invIB;
+            if (k <= Scalar(kEpsilon))
+            {
+                continue;
+            }
+
+            const Scalar lambda = -rate * error / k;
+            bodyA.transform.rotation.angle =
+                wrapAngle(bodyA.transform.rotation.angle - constraint.invIA * joint.ratio * lambda);
+            bodyB.transform.rotation.angle = wrapAngle(bodyB.transform.rotation.angle + constraint.invIB * lambda);
+            break;
+        }
+
+        case JointType::RackPinion:
+        {
+            // 齿条位移 - 半径·齿轮转角：齿条沿轴投影、齿轮用连续相位，误差夹到最大修正量
+            Joint2* state = constraint.joint;
+            state->phaseB = unwrapPhase(state->phaseB, bodyB.transform.rotation.angle);
+            const Scalar travel = dot(bodyA.transform.position - joint.groundAnchorA, constraint.axis);
+            const Scalar error = clampValue(travel - joint.ratio * (state->phaseB - joint.referenceAngle),
+                                            -maxCorrection, maxCorrection);
+            if (std::fabs(error) <= Scalar(kEpsilon))
+            {
+                continue;
+            }
+
+            const Scalar k = constraint.invMassA + constraint.invIB * joint.ratio * joint.ratio;
+            if (k <= Scalar(kEpsilon))
+            {
+                continue;
+            }
+
+            const Scalar lambda = -rate * error / k;
+            bodyA.transform.position += constraint.axis * (lambda * constraint.invMassA);
+            bodyB.transform.rotation.angle =
+                wrapAngle(bodyB.transform.rotation.angle - constraint.invIB * joint.ratio * lambda);
             break;
         }
 

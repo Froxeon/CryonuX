@@ -911,7 +911,125 @@ void spawnPulley()
     gScene.wakeAll();
 }
 
+void spawnGearTrain()
+{
+    // 一对"齿轮"：两根横杆各自钉在静态轴承上绕 Z 轴自转，齿轮关节 ratio = -1 把转速反向锁在一起。
+    // 主动杆带马达，从动杆只能跟着反向转，画面上一眼能看出耦合。
+    const Vec3 centerA(Scalar(-1.6), Scalar(2.4), Scalar(0));
+    const Vec3 centerB(Scalar(1.6), Scalar(2.4), Scalar(0));
+    const Vec3 axis(Scalar(0), Scalar(0), Scalar(1));
+
+    const auto addBearing = [](const Vec3& position) {
+        BodyDef3 def;
+        def.setType(BodyType::Static).setPosition(position);
+        const BodyHandle handle = gScene.createBody(def);
+        gScene.setShape(handle, Shape3::makeSphere(Scalar(0.14)));
+        gBodies.push_back(handle);
+        return handle;
+    };
+
+    const auto addArm = [](const Vec3& position) {
+        const Shape3 shape = Shape3::makeBox(Scalar(0.85), Scalar(0.09), Scalar(0.09));
+        BodyDef3 def;
+        def.setType(BodyType::Dynamic)
+            .setPosition(position)
+            .setMassData(computeMass(shape, Scalar(900)))
+            .setMaterial(Scalar(0.4), Scalar(0.05));
+        const BodyHandle handle = gScene.createBody(def);
+        gScene.setShape(handle, shape);
+        gBodies.push_back(handle);
+        return handle;
+    };
+
+    const BodyHandle bearingA = addBearing(centerA);
+    const BodyHandle bearingB = addBearing(centerB);
+    const BodyHandle armA = addArm(centerA);
+    const BodyHandle armB = addArm(centerB);
+
+    JointDef3 revoluteA;
+    revoluteA.type = JointType3::Revolute;
+    revoluteA.setBodies(armA, bearingA).setAnchors(Vec3::zero(), Vec3::zero()).setAxis(axis);
+    revoluteA.setMotor(Scalar(2.5), Scalar(280));
+    gScene.addJoint(revoluteA);
+
+    JointDef3 revoluteB;
+    revoluteB.type = JointType3::Revolute;
+    revoluteB.setBodies(armB, bearingB).setAnchors(Vec3::zero(), Vec3::zero()).setAxis(axis);
+    gScene.addJoint(revoluteB);
+
+    JointDef3 gear;
+    gear.type = JointType3::Gear;
+    gear.setBodies(armA, armB).setGear(axis, axis, Scalar(-1));
+    gScene.addJoint(gear);
+    gScene.wakeAll();
+}
+
+void spawnRackPinion()
+{
+    // 齿条-齿轮：齿轮由铰链钉在静态轴承上带马达，齿条被滑轨按住只能沿 X 滑，
+    // 两者用 RackPinion 连起来，齿条位移 = 半径 · 齿轮转角。
+    const Scalar radius = Scalar(0.55);
+    const Vec3 pinionCenter(Scalar(0), Scalar(3.2), Scalar(0));
+    const Vec3 rackCenter(Scalar(0), pinionCenter[1] - radius - Scalar(0.1), Scalar(0));
+    // 圆柱工厂造出来的盘是"轴朝 +Y"的，绕 X 转 90° 让它立起来：轮面朝镜头，轴指向 +Z。
+    const Rotation3 upright = Rotation3::fromAxisAngle(Vec3(Scalar(1), Scalar(0), Scalar(0)), kPi * Scalar(0.5));
+    const Vec3 pinionAxis(Scalar(0), Scalar(1), Scalar(0));
+
+    const auto addStatic = [](const Vec3& position, const Shape3& shape) {
+        BodyDef3 def;
+        def.setType(BodyType::Static).setPosition(position);
+        const BodyHandle handle = gScene.createBody(def);
+        gScene.setShape(handle, shape);
+        gBodies.push_back(handle);
+        return handle;
+    };
+
+    const BodyHandle bearing = addStatic(pinionCenter, Shape3::makeSphere(Scalar(0.12)));
+    const BodyHandle rail = addStatic(rackCenter, Shape3::makeBox(Scalar(2.2), Scalar(0.02), Scalar(0.2)));
+
+    const Shape3 pinionShape = Shape3::makeHullCylinder(16, radius, Scalar(0.12));
+    BodyDef3 pinionDef;
+    pinionDef.setType(BodyType::Dynamic)
+        .setPosition(pinionCenter)
+        .setRotation(upright)
+        .setMassData(computeMass(pinionShape, Scalar(900)))
+        .setMaterial(Scalar(0.4), Scalar(0.05));
+    const BodyHandle pinion = gScene.createBody(pinionDef);
+    gScene.setShape(pinion, pinionShape);
+    gBodies.push_back(pinion);
+
+    const Shape3 rackShape = Shape3::makeBox(Scalar(1.6), Scalar(0.12), Scalar(0.16));
+    BodyDef3 rackDef;
+    rackDef.setType(BodyType::Dynamic)
+        .setPosition(rackCenter)
+        .setMassData(computeMass(rackShape, Scalar(700)))
+        .setMaterial(Scalar(0.4), Scalar(0.05));
+    const BodyHandle rack = gScene.createBody(rackDef);
+    gScene.setShape(rack, rackShape);
+    gBodies.push_back(rack);
+
+    JointDef3 hinge;
+    hinge.type = JointType3::Revolute;
+    hinge.setBodies(pinion, bearing).setAnchors(Vec3::zero(), Vec3::zero()).setAxis(pinionAxis);
+    hinge.setMotor(Scalar(2.5), Scalar(320));
+    gScene.addJoint(hinge);
+
+    JointDef3 slide;
+    slide.type = JointType3::Prismatic;
+    slide.setBodies(rack, rail).setAnchors(Vec3::zero(), Vec3::zero()).setAxis(Vec3(Scalar(1), Scalar(0), Scalar(0)));
+    // 给滑轨加行程，齿条滑到导轨端头就停住，不会一路跑出画面
+    slide.setLimit(Scalar(-1.1), Scalar(1.1));
+    gScene.addJoint(slide);
+
+    JointDef3 mesh;
+    mesh.type = JointType3::RackPinion;
+    mesh.setBodies(rack, pinion).setRackPinion(Vec3(Scalar(1), Scalar(0), Scalar(0)), pinionAxis, radius);
+    gScene.addJoint(mesh);
+    gScene.wakeAll();
+}
+
 void explodeScene()
+
 {
     const Vec3 center(Scalar(0), Scalar(1.3), Scalar(0));
     for (const BodyHandle handle : gBodies)
@@ -1042,7 +1160,7 @@ void drawHud()
         SetTextColor(gMemoryDc, RGB(140, 156, 178));
         line("LMB drag orbit   MMB drag pan   wheel zoom   RMB click spawn at cursor");
         line("1 box   2 sphere   3 capsule   4 hull   [ ] size   Space drop   E explode");
-        line("T ragdoll   V vehicle   U pulley   C clear   R reset   P pause   N step   G gravity");
+        line("T ragdoll   V vehicle   U pulley   K gears   L rack   C clear   R reset   P pause   N step   G gravity");
         line("F11 fullscreen   H help");
     }
 
@@ -1179,6 +1297,12 @@ void handleKeyDown(int key)
         break;
     case 'U':
         spawnPulley();
+        break;
+    case 'K':
+        spawnGearTrain();
+        break;
+    case 'L':
+        spawnRackPinion();
         break;
     case 'H':
         gShowHelp = !gShowHelp;
@@ -1379,6 +1503,14 @@ int renderShot(const char* path, double seconds, const char* cameraSpec, const c
         else if (std::strcmp(demo, "pulley") == 0)
         {
             spawnPulley();
+        }
+        else if (std::strcmp(demo, "rack") == 0)
+        {
+            spawnRackPinion();
+        }
+        else if (std::strcmp(demo, "gears") == 0)
+        {
+            spawnGearTrain();
         }
     }
 

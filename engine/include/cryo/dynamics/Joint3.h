@@ -15,7 +15,9 @@ namespace cryo
 ///   Revolute  —— 3 个平移 + 2 个角向约束，只留绕轴自转（门、轮轴、膝关节）；
 ///   Prismatic —— 2 个平移 + 3 个角向约束，只留沿轴平移（滑轨、活塞、升降台）；
 ///   Weld      —— 6 个约束全锁，相对位姿按创建时刻冻结（焊接、刚性连接）；
-///   Pulley    —— 1 个标量约束：两侧绳长按 ratio 加权之和守恒（滑轮组、升降吊索）。
+///   Pulley    —— 1 个标量约束：两侧绳长按 ratio 加权之和守恒（滑轮组、升降吊索）；
+///   Gear      —— 1 个标量约束：两侧绕各自轴的相位按 ratio 耦合（齿轮对、传动轴同步）；
+///   RackPinion —— 1 个混合约束：A 沿自身轴滑动的距离与 B 绕自身轴转过的角度按半径耦合（齿条、螺旋）。
 enum class JointType3 : std::uint8_t
 {
     Distance,
@@ -23,7 +25,9 @@ enum class JointType3 : std::uint8_t
     Revolute,
     Prismatic,
     Weld,
-    Pulley
+    Pulley,
+    Gear,
+    RackPinion
 };
 
 struct JointDef3
@@ -38,6 +42,8 @@ struct JointDef3
     Scalar length{0};
     /// Revolute / Prismatic 的轴，写在 A 的局部坐标系里；零向量按 +Y 处理。
     Vec3 localAxisA{};
+    /// Gear 的 B 侧轴，写在 B 的局部坐标系里；零向量按 +Y 处理。
+    Vec3 localAxisB{};
 
     /// Revolute / Prismatic 的限位：绕轴转角（rad）或沿轴位移（m），区间含端点。
     bool enableLimit{false};
@@ -49,7 +55,7 @@ struct JointDef3
     Scalar motorSpeed{0};
     Scalar motorForce{0};
 
-    /// Pulley 的两个固定端（世界坐标）与两侧绳长比。
+    /// Pulley 的两个固定端（世界坐标）与两侧绳长比；Gear 只用 ratio（传动比，啮合齿轮取负数）。
     Vec3 groundAnchorA{};
     Vec3 groundAnchorB{};
     Scalar ratio{1};
@@ -110,6 +116,27 @@ struct JointDef3
         ratio = ratioValue;
         return *this;
     }
+
+    /// 设置 Gear 两侧的轴（各自的局部坐标系）与传动比：相位 B - ratio·相位 A 守恒。
+    /// 轴的零位取创建时刻的姿态，相位从 0 起算，所以既不用填参考角也不用填参考姿态。
+    JointDef3& setGear(const Vec3& axisA, const Vec3& axisB, Scalar ratioValue)
+    {
+        localAxisA = axisA;
+        localAxisB = axisB;
+        ratio = ratioValue;
+        return *this;
+    }
+
+    /// 设置 RackPinion：A 是齿条（沿 axisA 滑，轴写在 A 的局部系）、B 是齿轮（绕 axisB 自转），
+    /// radius 是齿轮半径（m/rad），齿条位移与齿轮转角按"弧长"守恒。
+    /// 齿条的零位取创建时刻 A 的位置，齿轮的零位角取创建时刻 B 的转角，都不用手填。
+    JointDef3& setRackPinion(const Vec3& axisA, const Vec3& axisB, Scalar radius)
+    {
+        localAxisA = axisA;
+        localAxisB = axisB;
+        ratio = radius;
+        return *this;
+    }
 };
 
 struct Joint3
@@ -136,9 +163,20 @@ struct Joint3
     Scalar referenceAngle{0};
 
     /// Pulley 的两个固定端（世界坐标）与绳长比；length 存创建时刻的加权总绳长。
+    /// RackPinion 用 groundAnchorA 存齿条的零位（创建时刻 A 的位置）、ratio 存齿轮半径（m/rad）。
     Vec3 groundAnchorA{};
     Vec3 groundAnchorB{};
     Scalar ratio{1};
+
+    /// Gear / RackPinion 的 B 侧轴（B 的局部坐标系，创建时已归一化）。
+    Vec3 localAxisB{};
+    /// Gear 两侧的轴零位姿态：创建时刻各自的姿态。相位都是相对它算的。
+    /// RackPinion 只用 B 侧（齿轮），A 侧那对字段留空。
+    Rotation3 gearReferenceA{};
+    Rotation3 gearReferenceB{};
+    /// 两侧的连续相位（rad，不绕回）：每步用相对姿态的投影解卷绕后存在这里。
+    Scalar phaseA{0};
+    Scalar phaseB{0};
 
     bool collideConnected{false};
 

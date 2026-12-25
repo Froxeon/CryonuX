@@ -143,6 +143,12 @@ void Scene3::saveSnapshot(std::vector<std::uint8_t>& out) const
         writer.vec3(joint.groundAnchorA);
         writer.vec3(joint.groundAnchorB);
         writer.scalar(joint.ratio);
+        // 齿轮：B 侧轴、两侧的轴零位姿态与连续相位
+        writer.vec3(joint.localAxisB);
+        writer.quat(joint.gearReferenceA);
+        writer.quat(joint.gearReferenceB);
+        writer.scalar(joint.phaseA);
+        writer.scalar(joint.phaseB);
         // 预热冲量：不存的话，装载后的第一步是从零冲量开始解，轨迹会和存档前分叉
         writer.vec3(joint.impulse);
         writer.vec3(joint.angularImpulse);
@@ -325,6 +331,11 @@ bool Scene3::loadSnapshot(const std::uint8_t* data, std::size_t size)
         std::uint8_t enableLimit = 0;
         std::uint8_t enableMotor = 0;
         Scalar referenceAngle = 0;
+        Vec3 localAxisB{};
+        Rotation3 gearReferenceA{};
+        Rotation3 gearReferenceB{};
+        Scalar phaseA = 0;
+        Scalar phaseB = 0;
         Vec3 impulse{};
         Vec3 angularImpulse{};
         JointDef3 def;
@@ -335,6 +346,8 @@ bool Scene3::loadSnapshot(const std::uint8_t* data, std::size_t size)
             !reader.scalar(def.upperLimit) || !reader.u8(enableMotor) || !reader.scalar(def.motorSpeed) ||
             !reader.scalar(def.motorForce) || !reader.scalar(referenceAngle) ||
             !reader.vec3(def.groundAnchorA) || !reader.vec3(def.groundAnchorB) || !reader.scalar(def.ratio) ||
+            !reader.vec3(localAxisB) || !reader.quat(gearReferenceA) || !reader.quat(gearReferenceB) ||
+            !reader.scalar(phaseA) || !reader.scalar(phaseB) ||
             !reader.vec3(impulse) || !reader.vec3(angularImpulse))
         {
             return false;
@@ -343,6 +356,7 @@ bool Scene3::loadSnapshot(const std::uint8_t* data, std::size_t size)
         def.bodyA = BodyHandle{indexA, generationA};
         def.bodyB = BodyHandle{indexB, generationB};
         def.localAxisA = localAxisA;
+        def.localAxisB = localAxisB;
         def.enableLimit = enableLimit != 0;
         def.enableMotor = enableMotor != 0;
         def.collideConnected = collideConnected != 0;
@@ -353,6 +367,13 @@ bool Scene3::loadSnapshot(const std::uint8_t* data, std::size_t size)
         {
             joint->referenceRotation = referenceRotation;
             joint->referenceAngle = referenceAngle;
+            // 齿条的零位是"创建时刻 A 的位置"，重建时 addJoint 会按重建后的位姿重取，
+            // 这里必须还原成存档里的值，否则装载后齿条会立刻被拉去看错的零位。
+            joint->groundAnchorA = def.groundAnchorA;
+            joint->gearReferenceA = gearReferenceA;
+            joint->gearReferenceB = gearReferenceB;
+            joint->phaseA = phaseA;
+            joint->phaseB = phaseB;
             joint->impulse = impulse;
             joint->angularImpulse = angularImpulse;
         }

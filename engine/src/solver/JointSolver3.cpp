@@ -70,12 +70,26 @@ Scalar JointSolver3::angularMassTerm(const Body3& body, const Vec3& r, const Vec
 
 void JointSolver3::refreshRow(Constraint& constraint, Row& row)
 {
+    if (row.mixed)
+    {
+        // 混合行：A 只平移（沿 direction）、B 只自转（沿 directionA，已经带上半径）。
+        row.jvA = row.direction;
+        row.jwA = Vec3::zero();
+        row.jvB = Vec3::zero();
+        row.jwB = row.directionA;
+        const Scalar k = constraint.invMassA * dot(row.direction, row.direction) +
+                         dot(row.jwB, constraint.bodyB->inertiaWorld.solve(Angular3(row.jwB)).value);
+        row.mass = k > Scalar(kEpsilon) ? Scalar(1) / k : Scalar(0);
+        return;
+    }
+
     if (row.angular)
     {
-        // 角向行：平移 Jacobian 为零，只有角 Jacobian ±dir。
+        // 角向行：平移 Jacobian 为零，只有角 Jacobian。等值行的两支互为反向，
+        // 齿轮这种按传动比耦合的由 directionA 自带 A 侧方向。
         row.jvA = Vec3::zero();
         row.jvB = Vec3::zero();
-        row.jwA = row.direction * Scalar(-1);
+        row.jwA = row.symmetric ? row.direction * Scalar(-1) : row.directionA;
         row.jwB = row.direction;
         // 静态体的 invWorldTensor 是全零矩阵，solve 出来就是零，不必特判。
         const Scalar k = dot(row.jwA, constraint.bodyA->inertiaWorld.solve(Angular3(row.jwA)).value) +
@@ -131,6 +145,76 @@ void JointSolver3::buildPulleyRow(Constraint& constraint, Row& row)
     row.direction = unitA * Scalar(-1);
     row.directionB = unitB * joint.ratio;
     refreshRow(constraint, row);
+}
+
+Scalar JointSolver3::gearPhase(const Body3& body, const Rotation3& reference, const Vec3& localAxis, Scalar& previous)
+{
+    // 相对参考姿态的转角，投影到"当前姿态下该体的轴"上。
+    const Rotation3 relative = body.transform.rotation * reference.inverse();
+    const Vec3 axis = normalized(body.transform.rotation.rotate(localAxis));
+    const Quat<Scalar>& q = relative.q;
+    const Scalar sign = q.w < Scalar(0) ? Scalar(-1) : Scalar(1);
+    const Vec3 vector(q.x * sign, q.y * sign, q.z * sign);
+    const Scalar raw = Scalar(2) * std::atan2(dot(vector, axis), q.w * sign);
+
+    // 四元数只能给出 (-π, π] 的转角，连续自转就会绕回；按一步以内的增量解卷绕。
+    Scalar delta = raw - previous;
+    while (delta > kPi)
+    {
+        delta -= Scalar(2) * kPi;
+    }
+    while (delta < -kPi)
+    {
+        delta += Scalar(2) * kPi;
+    }
+    previous += delta;
+    return previous;
+}
+
+Scalar JointSolver3::gearError(Constraint& constraint)
+{
+    Joint3& joint = *constraint.joint;
+    const Scalar phaseA = gearPhase(*constraint.bodyA, joint.gearReferenceA, joint.localAxisA, joint.phaseA);
+    const Scalar phaseB = gearPhase(*constraint.bodyB, joint.gearReferenceB, joint.localAxisB, joint.phaseB);
+    return phaseB - joint.ratio * phaseA;
+}
+
+void JointSolver3::buildGearRow(Constraint& constraint, Row& row)
+{
+    const Joint3& joint = *constraint.joint;
+    const Vec3 axisA = normalized(constraint.bodyA->transform.rotation.rotate(joint.localAxisA));
+    const Vec3 axisB = normalized(constraint.bodyB->transform.rotation.rotate(joint.localAxisB));
+
+    // C = phaseB - ratio·phaseA，所以 A 侧角 Jacobian 是 -ratio·axisA，B 侧是 axisB。
+    row.angular = true;
+    row.symmetric = false;
+    row.directionA = axisA * Scalar(-1) * joint.ratio;
+    row.direction = axisB;
+    refreshRow(constraint, row);
+}
+
+void JointSolver3::buildRackRow(Constraint& constraint, Row& row)
+{
+    const Joint3& joint = *constraint.joint;
+    const Vec3 axisA = normalized(constraint.bodyA->transform.rotation.rotate(joint.localAxisA));
+    const Vec3 axisB = normalized(constraint.bodyB->transform.rotation.rotate(joint.localAxisB));
+
+    // C = 沿轴位移 - 半径·齿轮相位，所以 A 侧是平移、B 侧是角向：dC/dv_A = axisA、dC/dω_B = -半径·axisB。
+    row.mixed = true;
+    row.angular = false;
+    row.symmetric = false;
+    row.direction = axisA;
+    row.directionA = axisB * Scalar(-1) * joint.ratio;
+    refreshRow(constraint, row);
+}
+
+Scalar JointSolver3::rackError(Constraint& constraint)
+{
+    Joint3& joint = *constraint.joint;
+    const Vec3 axisA = normalized(constraint.bodyA->transform.rotation.rotate(joint.localAxisA));
+    const Scalar travel = dot(constraint.bodyA->transform.position - joint.groundAnchorA, axisA);
+    const Scalar phase = gearPhase(*constraint.bodyB, joint.gearReferenceB, joint.localAxisB, joint.phaseB);
+    return travel - joint.ratio * phase;
 }
 
 void JointSolver3::applyRow(Constraint& constraint, const Row& row, Scalar lambda)
@@ -391,6 +475,40 @@ void JointSolver3::prepare(JointSet3& joints, World3& world, Scalar h, const std
                 addRow(true, i, Vec3::axis(i));
             }
             break;
+
+        case JointType3::Gear:
+        {
+            // 相位每帧先刷新一次，保证存回关节的连续相位跟得上真实姿态。
+            gearError(constraint);
+
+            Row& row = constraint.rows[constraint.rowCount];
+            row = Row{};
+            row.slot = 0;
+            row.lower = -kBig;
+            row.upper = kBig;
+            row.warmStart = true;
+            row.impulse = joint.angularImpulse[0];
+            buildGearRow(constraint, row);
+            constraint.rowCount += 1;
+            break;
+        }
+
+        case JointType3::RackPinion:
+        {
+            // 齿轮相位同样每帧先刷新一次，齿条的位移是线性的，没有绕回问题。
+            rackError(constraint);
+
+            Row& row = constraint.rows[constraint.rowCount];
+            row = Row{};
+            row.slot = 0;
+            row.lower = -kBig;
+            row.upper = kBig;
+            row.warmStart = true;
+            row.impulse = joint.impulse[0];
+            buildRackRow(constraint, row);
+            constraint.rowCount += 1;
+            break;
+        }
         }
 
         m_stats.constraints += 1;
@@ -592,6 +710,44 @@ void JointSolver3::solveConstraintPositions(Constraint& constraint, const JointC
             const Vec3 worldB = constraint.bodyB->transform.transformPoint(joint.localAnchorB);
             const Scalar error = length(worldA - joint.groundAnchorA) +
                                  joint.ratio * length(worldB - joint.groundAnchorB) - joint.length;
+            if (std::fabs(error) <= Scalar(kEpsilon))
+            {
+                continue;
+            }
+            Scalar correction = config.positionCorrectionRate * error;
+            correction = std::max(-config.maxLinearCorrection, std::min(config.maxLinearCorrection, correction));
+            applyPositionImpulse(constraint, row, -correction * row.mass);
+            continue;
+        }
+
+        // 齿轮的误差是"两侧相位按传动比耦合"，不是某条轴上的投影：相位先按当前姿态解卷绕，再单独算。
+        if (row.angular && joint.type == JointType3::Gear)
+        {
+            buildGearRow(constraint, row);
+            if (row.mass <= Scalar(0))
+            {
+                continue;
+            }
+            const Scalar error = gearError(constraint);
+            if (std::fabs(error) <= config.angularSlop)
+            {
+                continue;
+            }
+            Scalar correction = config.positionCorrectionRate * error;
+            correction = std::max(-config.maxLinearCorrection, std::min(config.maxLinearCorrection, correction));
+            applyPositionImpulse(constraint, row, -correction * row.mass);
+            continue;
+        }
+
+        // 齿条-齿轮的误差是混合口径（沿轴位移对半径·相位），行要按当前姿态重建。
+        if (row.mixed && joint.type == JointType3::RackPinion)
+        {
+            buildRackRow(constraint, row);
+            if (row.mass <= Scalar(0))
+            {
+                continue;
+            }
+            const Scalar error = rackError(constraint);
             if (std::fabs(error) <= Scalar(kEpsilon))
             {
                 continue;

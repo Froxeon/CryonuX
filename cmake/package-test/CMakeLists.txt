@@ -4,7 +4,7 @@ cmake_minimum_required(VERSION 3.25)
 # 用于验证安装/导出规则是否完整（头文件、静态库、Threads 依赖、标量定义）。
 project(CryonuxPackageSmoke LANGUAGES CXX)
 
-set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 

@@ -24,7 +24,11 @@ add_executable(cryo_tests
     joints3/Joint3TypesTests.cpp
     joints3/Joint3LimitMotorTests.cpp
     joints3/Joint3PulleyTests.cpp
+    joints3/Joint3GearTests.cpp
+    joints3/Joint3RackPinionTests.cpp
     joints2/Joint2PulleyTests.cpp
+    joints2/Joint2GearTests.cpp
+    joints2/Joint2RackPinionTests.cpp
     world3/Scene3Tests.cpp
     query/Query2Tests.cpp
     events/Events2Tests.cpp
