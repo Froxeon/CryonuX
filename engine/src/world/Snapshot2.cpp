@@ -130,6 +130,8 @@ void Scene2::saveSnapshot(std::vector<std::uint8_t>& out) const
         writer.vec2(joint.groundAnchorA);
         writer.vec2(joint.groundAnchorB);
         writer.scalar(joint.ratio);
+        writer.scalar(joint.breakForce);
+        writer.scalar(joint.breakTorque);
         // 连续相位：齿轮与齿条-齿轮靠它跨圈比较转角，不存的话装载后会在 ±π 处打结
         writer.scalar(joint.phaseA);
         writer.scalar(joint.phaseB);
@@ -305,7 +307,8 @@ bool Scene2::loadSnapshot(const std::uint8_t* data, std::size_t size)
             !reader.u8(enableLimit) || !reader.scalar(def.lowerLimit) || !reader.scalar(def.upperLimit) ||
             !reader.u8(enableMotor) || !reader.scalar(def.motorSpeed) || !reader.scalar(def.motorForce) ||
             !reader.u8(collideConnected) || !reader.vec2(def.groundAnchorA) || !reader.vec2(def.groundAnchorB) ||
-            !reader.scalar(def.ratio) || !reader.scalar(phaseA) || !reader.scalar(phaseB) ||
+            !reader.scalar(def.ratio) || !reader.scalar(def.breakForce) || !reader.scalar(def.breakTorque) ||
+            !reader.scalar(phaseA) || !reader.scalar(phaseB) ||
             !reader.scalar(impulse0) || !reader.scalar(impulse1) ||
             !reader.scalar(impulse2) || !reader.scalar(impulse3))
         {

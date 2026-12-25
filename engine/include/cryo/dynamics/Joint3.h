@@ -62,6 +62,10 @@ struct JointDef3
 
     bool collideConnected{false};
 
+    /// 断裂阈值：0 表示该项永不折断。任一阈值被超过，关节在本子步末尾被拆除。
+    Scalar breakForce{0};
+    Scalar breakTorque{0};
+
     JointDef3& setBodies(BodyHandle a, BodyHandle b)
     {
         bodyA = a;
@@ -137,6 +141,28 @@ struct JointDef3
         ratio = radius;
         return *this;
     }
+
+    /// 设置断裂阈值：反作用力超过 linearForce（N）或力矩超过 angularTorque（N·m）时，
+    /// 关节在本子步末尾被拆除。任一项传 0 表示该项不判。
+    JointDef3& setBreakForce(Scalar linearForce, Scalar angularTorque = Scalar(0))
+    {
+        breakForce = linearForce;
+        breakTorque = angularTorque;
+        return *this;
+    }
+};
+
+/// 关节反作用力：上一子步速度迭代里，关节通过约束行传给两侧刚体的力与力矩。
+///
+/// 冲量除以子步长后返回，单位是 N 与 N·m；只含速度迭代的结果，不含位置修正。
+struct JointReaction3
+{
+    /// 关节作用在 A / B 上的力（N）。
+    Vec3 forceA{};
+    Vec3 forceB{};
+    /// 关节作用在 A / B 上的力矩（N·m）。
+    Vec3 torqueA{};
+    Vec3 torqueB{};
 };
 
 struct Joint3
@@ -183,6 +209,29 @@ struct Joint3
     /// 上一帧的累积冲量（预热用）：平移行在 impulse，角向行在 angularImpulse。
     Vec3 impulse{};
     Vec3 angularImpulse{};
+
+    /// 上一子步的反作用力（N / N·m），由求解器写回，见 JointReaction3。
+    Vec3 reactionForceA{};
+    Vec3 reactionForceB{};
+    Vec3 reactionTorqueA{};
+    Vec3 reactionTorqueB{};
+
+    /// 断裂阈值（见 JointDef3::setBreakForce），随关节一起入档。
+    Scalar breakForce{0};
+    Scalar breakTorque{0};
+    /// 求解器判出本子步已超过阈值；场景在子步末尾处理完就清掉。只在内部流转。
+    bool broken{false};
+};
+
+/// 一条关节断裂事件：和接触事件一样按固定子步派发，句柄在事件产生时已失效。
+struct JointBreakEvent3
+{
+    JointHandle handle{};
+    JointType3 type{JointType3::Distance};
+    BodyHandle bodyA{};
+    BodyHandle bodyB{};
+    /// 断开那一刻的受力（就是触发阈值的那个值）。
+    JointReaction3 reaction{};
 };
 
 /// Revolute / Prismatic 在轴上的相对位置：转角（rad）或沿轴位移（m），未减去零位。
@@ -222,6 +271,20 @@ public:
             if (slot.live)
             {
                 fn(slot.joint);
+            }
+        }
+    }
+
+    /// 与 forEach 相同，但一并给出句柄。断裂处理要"先收集句柄、再逐个删"，走这个。
+    template <typename Fn>
+    void forEachWithHandle(Fn&& fn)
+    {
+        for (std::size_t i = 0; i < m_slots.size(); ++i)
+        {
+            Slot& slot = m_slots[i];
+            if (slot.live)
+            {
+                fn(JointHandle{static_cast<std::uint32_t>(i), slot.generation}, slot.joint);
             }
         }
     }

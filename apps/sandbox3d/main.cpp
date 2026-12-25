@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "cryo/collision3/Shape3.h"
+#include "cryo/debug/DebugDraw.h"
 #include "cryo/modules/Ragdoll3.h"
 #include "cryo/modules/RaycastVehicle3.h"
 #include "cryo/world/Scene3.h"
@@ -1028,6 +1029,66 @@ void spawnRackPinion()
     gScene.wakeAll();
 }
 
+void spawnBreakable()
+{
+    // 可断关节：一块平台吊在四根"只能受 2500 N"的绳上，静置时每根约 1.25 kN 撑得住；
+    // 一颗 600 kg 的铁球从平台上方砸下来，张力峰值把四根绳一起拉断，平台带着球落到地面。
+    const Scalar beamY = Scalar(5.6);
+    const Scalar platformY = Scalar(2.6);
+
+    const auto addStatic = [](const Vec3& position, const Shape3& shape) {
+        BodyDef3 def;
+        def.setType(BodyType::Static).setPosition(position);
+        const BodyHandle handle = gScene.createBody(def);
+        gScene.setShape(handle, shape);
+        gBodies.push_back(handle);
+        return handle;
+    };
+
+    const Shape3 beamShape = Shape3::makeBox(Scalar(2), Scalar(0.06), Scalar(0.25));
+    const BodyHandle beam = addStatic(Vec3(Scalar(0), beamY, Scalar(0)), beamShape);
+
+    const Shape3 platformShape = Shape3::makeBox(Scalar(1.3), Scalar(0.1), Scalar(0.7));
+    BodyDef3 platformDef;
+    platformDef.setType(BodyType::Dynamic)
+        .setPosition(Vec3(Scalar(0), platformY, Scalar(0)))
+        .setMassData(computeMass(platformShape, Scalar(700)))
+        .setMaterial(Scalar(0.6), Scalar(0));
+    const BodyHandle platform = gScene.createBody(platformDef);
+    gScene.setShape(platform, platformShape);
+    gBodies.push_back(platform);
+
+    // 四根绳：梁底四角连到平台四角，长度取创建时刻的实际间距
+    for (int sx = -1; sx <= 1; sx += 2)
+    {
+        for (int sz = -1; sz <= 1; sz += 2)
+        {
+            const Vec3 anchorA(Scalar(sx) * Scalar(1.7), -Scalar(0.06), Scalar(sz) * Scalar(0.2));
+            const Vec3 anchorB(Scalar(sx) * Scalar(1.2), Scalar(0.1), Scalar(sz) * Scalar(0.5));
+            const Vec3 worldA = Vec3(Scalar(0), beamY, Scalar(0)) + anchorA;
+            const Vec3 worldB = Vec3(Scalar(0), platformY, Scalar(0)) + anchorB;
+
+            JointDef3 rope;
+            rope.type = JointType3::Distance;
+            rope.setBodies(beam, platform).setAnchors(anchorA, anchorB).setLength(length(worldB - worldA));
+            rope.setBreakForce(Scalar(2500));
+            gScene.addJoint(rope);
+        }
+    }
+
+    const Shape3 ballShape = Shape3::makeSphere(Scalar(0.55));
+    BodyDef3 ballDef;
+    ballDef.setType(BodyType::Dynamic)
+        .setPosition(Vec3(Scalar(0), Scalar(4.6), Scalar(0)))
+        .setMassData(computeMass(ballShape, Scalar(900)))
+        .setMaterial(Scalar(0.4), Scalar(0.1));
+    const BodyHandle ball = gScene.createBody(ballDef);
+    gScene.setShape(ball, ballShape);
+    gBodies.push_back(ball);
+
+    gScene.wakeAll();
+}
+
 void explodeScene()
 
 {
@@ -1050,6 +1111,61 @@ void explodeScene()
         body->awake = true;
         body->sleepTime = Scalar(0);
     }
+}
+
+// ---------------------------------------------------------------- 调试绘制
+
+std::uint32_t packColor(DebugColor color)
+{
+    return (static_cast<std::uint32_t>(color.r) << 16) | (static_cast<std::uint32_t>(color.g) << 8) |
+           static_cast<std::uint32_t>(color.b);
+}
+
+bool gShowAabb = false;
+bool gShowContacts = false;
+bool gShowCenters = false;
+
+/// 引擎只吐线段与点，这里把点画成一个随相机距离放大缩小的三轴十字。
+struct SandboxDebugSink final : DebugDrawSink3
+{
+    explicit SandboxDebugSink(const View& cameraView) : view(cameraView) {}
+
+    const View& view;
+
+    void line(const Vec3& a, const Vec3& b, DebugColor color) override
+    {
+        rasterizeLine(view, a, b, packColor(color), 2);
+    }
+
+    void point(const Vec3& position, Scalar size, DebugColor color) override
+    {
+        const std::uint32_t packed = packColor(color);
+        const Scalar arm = std::max(size, gCamera.distance * Scalar(0.006));
+        rasterizeLine(view, position - Vec3(arm, Scalar(0), Scalar(0)), position + Vec3(arm, Scalar(0), Scalar(0)), packed, 2);
+        rasterizeLine(view, position - Vec3(Scalar(0), arm, Scalar(0)), position + Vec3(Scalar(0), arm, Scalar(0)), packed, 2);
+        rasterizeLine(view, position - Vec3(Scalar(0), Scalar(0), arm), position + Vec3(Scalar(0), Scalar(0), arm), packed, 2);
+    }
+};
+
+/// 关节线常开（否则吊着的东西看起来像在飞），AABB / 接触点 / 质心按开关叠加。
+void renderDebugOverlay(const View& view)
+{
+    DebugDrawFlags flags = DebugDrawFlags::Joints;
+    if (gShowAabb)
+    {
+        flags = flags | DebugDrawFlags::Aabbs;
+    }
+    if (gShowContacts)
+    {
+        flags = flags | DebugDrawFlags::Contacts;
+    }
+    if (gShowCenters)
+    {
+        flags = flags | DebugDrawFlags::CentersOfMass;
+    }
+
+    SandboxDebugSink sink{view};
+    gScene.debugDraw(sink, flags);
 }
 
 // ---------------------------------------------------------------- 拾取与交互
@@ -1091,6 +1207,8 @@ void renderScene()
         }
         emitBodyMesh(view, *body, *shape, paletteColor(static_cast<int>(handle.index)));
     }
+
+    renderDebugOverlay(view);
 
     // 射线悬挂的轮子没有刚体，画成小球挂上去，方便看清车是怎么"站"在四条射线上的
     if (gHasVehicle)
@@ -1161,7 +1279,7 @@ void drawHud()
         line("LMB drag orbit   MMB drag pan   wheel zoom   RMB click spawn at cursor");
         line("1 box   2 sphere   3 capsule   4 hull   [ ] size   Space drop   E explode");
         line("T ragdoll   V vehicle   U pulley   K gears   L rack   C clear   R reset   P pause   N step   G gravity");
-        line("F11 fullscreen   H help");
+        line("J breakable   B aabbs   O contacts   M centers of mass   F11 fullscreen   H help");
     }
 
     // 准星：让"右键在这个位置生成"有落点感
@@ -1283,6 +1401,15 @@ void handleKeyDown(int key)
     case 'C':
         clearDynamicBodies();
         break;
+    case 'B':
+        gShowAabb = !gShowAabb;
+        break;
+    case 'O':
+        gShowContacts = !gShowContacts;
+        break;
+    case 'M':
+        gShowCenters = !gShowCenters;
+        break;
     case 'R':
         resetScene();
         break;
@@ -1303,6 +1430,9 @@ void handleKeyDown(int key)
         break;
     case 'L':
         spawnRackPinion();
+        break;
+    case 'J':
+        spawnBreakable();
         break;
     case 'H':
         gShowHelp = !gShowHelp;
@@ -1512,6 +1642,10 @@ int renderShot(const char* path, double seconds, const char* cameraSpec, const c
         {
             spawnGearTrain();
         }
+        else if (std::strcmp(demo, "break") == 0)
+        {
+            spawnBreakable();
+        }
     }
 
     // 可选：固定机位拍对比图，避免"每次截图角度都不一样"
@@ -1582,6 +1716,7 @@ int main(int argc, char** argv)
     const char* shotPath = nullptr;
     const char* cameraSpec = nullptr;
     const char* demoSpec = nullptr;
+    const char* debugSpec = nullptr;
     double shotSeconds = 3.0;
     bool statsRequested = false;
     for (int i = 1; i < argc; ++i)
@@ -1606,8 +1741,20 @@ int main(int argc, char** argv)
         {
             statsRequested = true;
         }
+        else if (std::strcmp(argv[i], "--debug") == 0 && (i + 1) < argc)
+        {
+            debugSpec = argv[++i];
+        }
 
 
+    }
+
+    // --debug aabb,contacts,com：和 B / O / M 三个键等价，方便离屏出对比图
+    if (debugSpec != nullptr)
+    {
+        gShowAabb = std::strstr(debugSpec, "aabb") != nullptr;
+        gShowContacts = std::strstr(debugSpec, "contacts") != nullptr;
+        gShowCenters = std::strstr(debugSpec, "com") != nullptr;
     }
 
     if (shotPath != nullptr)

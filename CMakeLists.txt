@@ -76,7 +76,8 @@ add_library(cryo_engine STATIC
     engine/src/solver/JointSolver3.cpp
     engine/src/solver/SleepManager.cpp
     engine/src/world/Scene2.cpp
-    engine/src/world/Scene3.cpp)
+    engine/src/world/Scene3.cpp
+    engine/src/world/DebugDraw.cpp)
 add_library(cryo::engine ALIAS cryo_engine)
 set_target_properties(cryo_engine PROPERTIES EXPORT_NAME engine)
 

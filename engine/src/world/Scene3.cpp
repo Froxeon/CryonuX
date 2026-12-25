@@ -855,6 +855,7 @@ void Scene3::innerStep(Scalar h)
 
     // 9. 与上一帧流形做差分，产出本子步的接触事件（要在覆盖缓存之前）。
     mark = m_profiler.begin();
+    breakBrokenJoints();
     computeContactEvents();
 
     // 10. 缓存本帧流形，作为下一帧的预热来源。
@@ -870,6 +871,35 @@ void Scene3::innerStep(Scalar h)
                   return lhs.first < rhs.first;
               });
     m_profiler.end(ProfileStage::Events, mark);
+}
+
+void Scene3::breakBrokenJoints()
+{
+    m_jointBreakEvents.clear();
+    if (m_jointSet.liveCount() == 0)
+    {
+        return;
+    }
+
+    // 先收集，再逐个删：删除会改槽位状态，不能在遍历里做
+    m_jointSet.forEachWithHandle([&](JointHandle handle, const Joint3& joint) {
+        if (!joint.broken)
+        {
+            return;
+        }
+        JointBreakEvent3 event;
+        event.handle = handle;
+        event.type = joint.type;
+        event.bodyA = joint.bodyA;
+        event.bodyB = joint.bodyB;
+        event.reaction = jointReaction(handle);
+        m_jointBreakEvents.push_back(event);
+    });
+
+    for (const JointBreakEvent3& event : m_jointBreakEvents)
+    {
+        removeJoint(event.handle);
+    }
 }
 
 void Scene3::computeContactEvents()

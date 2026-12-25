@@ -44,12 +44,15 @@
 - 使用方接入文档：装 SDK、`find_package`、裸链接（`cl` / `g++` 命令行）、子目录内嵌四种接法，含单/双精度包不可混链的说明
 - `cmake/package-test/` 使用方冒烟工程（只 include 伞形头，跑 2D/3D 各 120 帧）
 - 二进制快照：`Scene2` / `Scene3` 的 `saveSnapshot` / `loadSnapshot`，读回后仿真逐位继续；关节的轴、焊接的参考姿态与预热冲量一并入档，装载后第一步的约束求解与存档前完全一致
+- 关节反作用力反馈：`JointReaction2` / `JointReaction3` 与 `Scene2::jointReaction` / `Scene3::jointReaction`，把速度迭代累积的冲量除以子步长，直接给出关节传给两侧刚体的力（N）与力矩（N·m）；等值约束两侧等大反向，齿轮 `τB = -τA / ratio`、齿条-齿轮 `τB = -半径 × 推力`，可用于判破坏、驱音效、画受力箭头
+- 可断关节：`JointDef2/JointDef3::setBreakForce(力, 力矩)` 设阈值（任一传 0 = 该项不判），求解器在写回反作用力时比 `max|F|` 与 `max|τ|`、只打标记，`Scene2::breakBrokenJoints` / `Scene3::breakBrokenJoints` 在子步末尾（整岛休眠之后、接触事件之前）统一拆除，避免在迭代中间销毁求解器还攥着的约束行；`Scene2::jointBreakEvents()` / `Scene3::jointBreakEvents()` 按子步派发 `JointBreakEvent2` / `JointBreakEvent3`（句柄、类型、两端、断开时的受力），顺序为关节槽位升序、与线程数无关；阈值随快照入档，`broken` 是瞬态不入档
 - 可观测性：`Profiler`（11 段、纯头、零分配）与 `SceneStats` 快照
-- 交互式沙盒：`cryo_sandbox2d`、`cryo_sandbox3d`，以及 `cryo_collision_lab`、`cryo_solver_lab`（Demo 7 是 2D 滑轮、Demo 8 是 2D 齿轮传动；3D 沙盒按 K 键生成齿轮传动演示、按 L 键生成齿条传动演示；求解器实验室 Demo 9 是 2D 齿条传动）
+- 调试绘制：`DebugDrawFlags`（Shapes / Aabbs / CentersOfMass / Contacts / Joints / All）、`DebugColor` + 七个预设色、抽象 sink `DebugDrawSink2` / `DebugDrawSink3`（只收线段与点），`Scene2::debugDraw` / `Scene3::debugDraw` 是 `const`、不碰图形 API；线框口径为 2D 圆 16 段、多边形按边、3D 盒 12 棱、球三圈正交大圆共 48 段、胶囊两圈 + 4 母线、凸包按共面顶点判边；`Contacts` 画接触点与沿法线的 0.25 m 箭头，`Joints` 画锚点连线与锚点、滑轮额外两段绳
+- 交互式沙盒：`cryo_sandbox2d`、`cryo_sandbox3d`，以及 `cryo_collision_lab`、`cryo_solver_lab`（Demo 7 是 2D 滑轮、Demo 8 是 2D 齿轮传动；3D 沙盒按 K 键生成齿轮传动演示、按 L 键生成齿条传动演示、按 J 键生成可断绳演示，`B` / `O` / `M` 切换 AABB、接触点与法线、质心，关节线改走 `Scene3::debugDraw` 常开并支持 `--debug "aabb,contacts,com"`；2D 求解实验室同样支持 `B` / `O` / `M` 与 `--debug`，走 `Scene2::debugDraw`，Demo 9 是 2D 齿条传动、Demo 10 是可断绳）
 
 ### 质量门槛
 
-- 单元测试 299 条，四个配置全绿：MSVC RelWithDebInfo、MSVC Debug、GCC float、GCC double，均在 C++23 下编译
+- 单元测试 325 条，四个配置全绿：MSVC RelWithDebInfo、MSVC Debug、GCC float、GCC double，均在 C++23 下编译
 - 确定性用例：状态哈希比对单线程与 2/4/8 线程的最终状态，要求逐位一致
 - fuzz 用例：退化几何（超大速度、深穿透、零面积多边形、共面接触）随机轰炸，要求不崩、不出 NaN
 - 场景基准与性能预算：`cryo_scenebench --budget` 作为 CTest 用例（`ctest -L perf`），五个场景的预算按 120 Hz 子步计

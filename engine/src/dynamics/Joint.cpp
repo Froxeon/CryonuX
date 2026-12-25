@@ -37,6 +37,8 @@ JointHandle JointSet2::create(const JointDef2& def)
     slot.joint.groundAnchorA = def.groundAnchorA;
     slot.joint.groundAnchorB = def.groundAnchorB;
     slot.joint.ratio = def.ratio;
+    slot.joint.breakForce = def.breakForce;
+    slot.joint.breakTorque = def.breakTorque;
     slot.joint.id = index;
     slot.joint.alive = true;
     slot.alive = true;

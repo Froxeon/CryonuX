@@ -30,7 +30,7 @@ constexpr int kWindowHeight = 720;
 constexpr Scalar kPixelsPerMeter = Scalar(62);
 constexpr int kOriginScreenX = kWindowWidth / 2;
 constexpr int kGroundMargin = 120;
-constexpr int kDemoCount = 9;
+constexpr int kDemoCount = 10;
 
 int toScreenX(Scalar x)
 {
@@ -43,7 +43,8 @@ int toScreenY(Scalar y)
 }
 
 const char* kDemoNames[kDemoCount] = {"box stack (sleeping)", "pyramid", "friction ramp", "restitution balls",
-                                      "joint chain", "CCD bullet", "pulley", "gear train", "rack and pinion"};
+                                      "joint chain", "CCD bullet", "pulley", "gear train", "rack and pinion",
+                                      "breakable ropes"};
 
 struct Item
 {
@@ -59,6 +60,39 @@ COLORREF dim(COLORREF color, double factor)
     const int blue = static_cast<int>(GetBValue(color) * factor);
     return RGB(red, green, blue);
 }
+
+bool gShowAabb = false;
+bool gShowContacts = false;
+bool gShowCenters = false;
+
+/// 调试绘制的 GDI 接收端：引擎只吐线段与点，这里换成 MoveToEx / LineTo 和一个小圆点。
+struct LabDebugSink final : cryo::DebugDrawSink2
+{
+    explicit LabDebugSink(HDC target) : dc(target) {}
+
+    HDC dc;
+
+    void line(const Vec2& a, const Vec2& b, cryo::DebugColor color) override
+    {
+        HPEN pen = CreatePen(PS_SOLID, 1, RGB(color.r, color.g, color.b));
+        HGDIOBJ oldPen = SelectObject(dc, pen);
+        MoveToEx(dc, toScreenX(a[0]), toScreenY(a[1]), nullptr);
+        LineTo(dc, toScreenX(b[0]), toScreenY(b[1]));
+        SelectObject(dc, oldPen);
+        DeleteObject(pen);
+    }
+
+    void point(const Vec2& position, Scalar, cryo::DebugColor color) override
+    {
+        HBRUSH brush = CreateSolidBrush(RGB(color.r, color.g, color.b));
+        HGDIOBJ oldBrush = SelectObject(dc, brush);
+        const int x = toScreenX(position[0]);
+        const int y = toScreenY(position[1]);
+        Ellipse(dc, x - 3, y - 3, x + 3, y + 3);
+        SelectObject(dc, oldBrush);
+        DeleteObject(brush);
+    }
+};
 
 /// 求解器实验室：驱动 Scene2（动力学 + 碰撞 + 求解 + 休眠），把稳定性和休眠状态画出来。
 class Lab
@@ -101,8 +135,11 @@ public:
         case 8:
             buildGearTrain();
             break;
-        default:
+        case 9:
             buildRackPinion();
+            break;
+        default:
+            buildBreakableRopes();
             break;
         }
     }
@@ -443,7 +480,48 @@ private:
         m_joints.push_back(m_scene->addJoint(mesh));
     }
 
-    void drawShape(HDC dc, const Item& item, const cryo::Body2& body) const;    void drawContacts(HDC dc) const;
+    /// 可断关节：木板吊在两根"只能受 1200 N"的绳上，静置时每根约 700 N 撑得住；
+    /// 一颗重球从高处砸下来，张力的瞬间峰值直接把两根绳拉断，木板连同球一起掉到地上。
+    void buildBreakableRopes()
+    {
+        addGround(Scalar(8));
+
+        const Scalar beamY = Scalar(6);
+        addShape(Vec2(Scalar(0), beamY), Scalar(0), cryo::Shape::makeBox(Scalar(2.4), Scalar(0.06)),
+                 cryo::BodyType::Static, Scalar(0), Scalar(0), Scalar(0.6), Scalar(0), RGB(80, 90, 108));
+        const cryo::BodyHandle beam = m_items.back().body;
+
+        const Scalar plankY = Scalar(3);
+        const cryo::BodyHandle plank = addBox(Vec2(Scalar(0), plankY), Scalar(0), Scalar(1.6), Scalar(0.125),
+                                             Scalar(0.6), Scalar(0), RGB(200, 160, 80));
+
+        // 绳：A 端挂在横梁下沿、B 端挂在木板顶角，长度取创建时刻的实际间距
+        const Vec2 beamAnchorA(Scalar(1.5), -Scalar(0.06));
+        const Vec2 plankAnchorB(Scalar(1.4), Scalar(0.125));
+        const Vec2 worldA = Vec2(Scalar(0), beamY) + beamAnchorA;
+        const Vec2 worldB = Vec2(Scalar(0), plankY) + plankAnchorB;
+        const Scalar ropeLength = length(worldB - worldA);
+
+        for (int side = 1; side >= -1; side -= 2)
+        {
+            const Scalar sign = Scalar(side);
+            cryo::JointDef2 rope;
+            rope.type = cryo::JointType::Distance;
+            rope.setBodies(beam, plank)
+                .setAnchors(Vec2(beamAnchorA[0] * sign, beamAnchorA[1]),
+                            Vec2(plankAnchorB[0] * sign, plankAnchorB[1]));
+            rope.setLength(ropeLength);
+            rope.setBreakForce(Scalar(1200));
+            m_joints.push_back(m_scene->addJoint(rope));
+        }
+
+        // 重球：半径 0.45、质量约 64 kg，从木板正上方 2 m 落下
+        addBall(Vec2(Scalar(0), Scalar(5)), Scalar(0.45), Scalar(0.4), Scalar(0.1), RGB(225, 95, 120));
+    }
+
+    void drawShape(HDC dc, const Item& item, const cryo::Body2& body) const;
+    void drawContacts(HDC dc) const;
+    void drawDebugOverlay(HDC dc) const;
     void drawJoints(HDC dc) const;
 
     std::unique_ptr<cryo::Scene2> m_scene;
@@ -599,6 +677,30 @@ void Lab::drawJoints(HDC dc) const
     DeleteObject(pen);
 }
 
+void Lab::drawDebugOverlay(HDC dc) const
+{
+    cryo::DebugDrawFlags flags = cryo::DebugDrawFlags::None;
+    if (gShowAabb)
+    {
+        flags = flags | cryo::DebugDrawFlags::Aabbs;
+    }
+    if (gShowContacts)
+    {
+        flags = flags | cryo::DebugDrawFlags::Contacts;
+    }
+    if (gShowCenters)
+    {
+        flags = flags | cryo::DebugDrawFlags::CentersOfMass;
+    }
+    if (flags == cryo::DebugDrawFlags::None)
+    {
+        return;
+    }
+
+    LabDebugSink sink(dc);
+    m_scene->debugDraw(sink, flags);
+}
+
 void Lab::draw(HDC dc)
 {
     RECT background{0, 0, kWindowWidth, kWindowHeight};
@@ -623,8 +725,12 @@ void Lab::draw(HDC dc)
         drawShape(dc, item, *body);
     }
 
-    drawContacts(dc);
+    if (!gShowContacts)
+    {
+        drawContacts(dc);
+    }
     drawJoints(dc);
+    drawDebugOverlay(dc);
 
     char buffer[256];
     std::snprintf(buffer, sizeof(buffer), "demo %d/%d : %s      t = %.2f s", m_demo, kDemoCount, demoName(),
@@ -651,7 +757,7 @@ void Lab::draw(HDC dc)
     SetTextColor(dc, RGB(150, 160, 176));
     TextOutA(dc, 16, 54, buffer, static_cast<int>(std::strlen(buffer)));
 
-    const char* hint = "1-9: switch demo   Space: pause   S: single step   R: reset   Esc: quit";
+    const char* hint = "1-9,0: switch demo   Space: pause   S: single step   B/O/M: aabb, contacts, com   R: reset   Esc: quit";
     SetTextColor(dc, RGB(110, 118, 132));
     TextOutA(dc, 16, kWindowHeight - 28, hint, static_cast<int>(std::strlen(hint)));
 }
@@ -673,11 +779,15 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             PostQuitMessage(0);
             return 0;
         }
-        if (gLab != nullptr && wParam >= '1' && wParam <= '1' + kDemoCount - 1)
+        if (gLab != nullptr && ((wParam >= '1' && wParam <= '9') || wParam == '0'))
         {
-            gLab->load(static_cast<int>(wParam - '0'));
-            gForceRedraw = true;
-            return 0;
+            const int index = wParam == '0' ? 10 : static_cast<int>(wParam - '0');
+            if (index <= kDemoCount)
+            {
+                gLab->load(index);
+                gForceRedraw = true;
+                return 0;
+            }
         }
         if (gLab != nullptr && wParam == 'R')
         {
@@ -693,6 +803,23 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         if (gLab != nullptr && wParam == 'S')
         {
             gLab->advance(1, Scalar(1) / Scalar(120));
+            gForceRedraw = true;
+            return 0;
+        }
+        if (gLab != nullptr && (wParam == 'B' || wParam == 'O' || wParam == 'M'))
+        {
+            if (wParam == 'B')
+            {
+                gShowAabb = !gShowAabb;
+            }
+            else if (wParam == 'O')
+            {
+                gShowContacts = !gShowContacts;
+            }
+            else
+            {
+                gShowCenters = !gShowCenters;
+            }
             gForceRedraw = true;
             return 0;
         }
@@ -915,6 +1042,13 @@ int main(int argc, char** argv)
         else if (std::strcmp(argv[i], "--demo") == 0 && i + 1 < argc)
         {
             demo = std::atoi(argv[++i]);
+        }
+        else if (std::strcmp(argv[i], "--debug") == 0 && i + 1 < argc)
+        {
+            const char* spec = argv[++i];
+            gShowAabb = std::strstr(spec, "aabb") != nullptr;
+            gShowContacts = std::strstr(spec, "contacts") != nullptr;
+            gShowCenters = std::strstr(spec, "com") != nullptr;
         }
     }
 

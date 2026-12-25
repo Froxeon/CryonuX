@@ -410,6 +410,9 @@ void JointSolver::solveVelocitiesOnce()
 
 void JointSolver::writeBackImpulses()
 {
+    // 反作用力 = 冲量 / 子步长。只累速度迭代的冲量：位置修正是几何项，不是物理力。
+    const Scalar invH = m_h > Scalar(kEpsilon) ? Scalar(1) / m_h : Scalar(0);
+
     for (Constraint& constraint : m_constraints)
     {
         Joint2* joint = constraint.joint;
@@ -417,6 +420,41 @@ void JointSolver::writeBackImpulses()
         joint->impulse1 = constraint.rowCount > 1 ? constraint.rows[1].impulse : Scalar(0);
         joint->impulse2 = constraint.rowCount > 2 ? constraint.rows[2].impulse : Scalar(0);
         joint->impulse3 = constraint.rowCount > 3 ? constraint.rows[3].impulse : Scalar(0);
+
+        Vec2 forceA{};
+        Vec2 forceB{};
+        Scalar torqueA = Scalar(0);
+        Scalar torqueB = Scalar(0);
+        for (int i = 0; i < constraint.rowCount; ++i)
+        {
+            const Row& row = constraint.rows[i];
+            const Scalar force = row.impulse * invH;
+            if (force == Scalar(0))
+            {
+                continue;
+            }
+            forceA += row.jvA * force;
+            forceB += row.jvB * force;
+            torqueA += row.jwA * force;
+            torqueB += row.jwB * force;
+        }
+        joint->reactionForceA = forceA;
+        joint->reactionForceB = forceB;
+        joint->reactionTorqueA = torqueA;
+        joint->reactionTorqueB = torqueB;
+
+        // 断裂判定：任一阈值被超过就打个标记，由场景在子步末尾统一拆除——
+        // 不能在迭代中间删关节，求解器手里还攥着它的约束行。
+        if (joint->breakForce > Scalar(0) || joint->breakTorque > Scalar(0))
+        {
+            const Scalar force = std::max(length(forceA), length(forceB));
+            const Scalar torque = std::max(std::fabs(torqueA), std::fabs(torqueB));
+            if ((joint->breakForce > Scalar(0) && force > joint->breakForce) ||
+                (joint->breakTorque > Scalar(0) && torque > joint->breakTorque))
+            {
+                joint->broken = true;
+            }
+        }
     }
 }
 

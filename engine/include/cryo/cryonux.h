@@ -29,6 +29,8 @@
 #include "cryo/collision/NarrowPhase.h"
 #include "cryo/collision/Shape.h"
 
+#include "cryo/debug/DebugDraw.h"
+
 // collision（3D）
 #include "cryo/collision3/BroadPhase3.h"
 #include "cryo/collision3/ConvexCollide.h"

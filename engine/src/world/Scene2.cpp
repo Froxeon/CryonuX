@@ -124,10 +124,44 @@ void Scene2::innerStep(Scalar h)
     m_world.clearForces();
     simulationTime += h;
 
+    // 8.5 断裂：求解器只打标记，这里统一拆除，避免在迭代中改关节表
+    mark = m_profiler.begin();
+    breakBrokenJoints();
+    m_profiler.end(ProfileStage::Events, mark);
+
     // 9. 接触事件：与上一子步的流形表差分（必须在下一帧覆盖碰撞世界之前）
     mark = m_profiler.begin();
     computeContactEvents();
     m_profiler.end(ProfileStage::Events, mark);
+}
+
+void Scene2::breakBrokenJoints()
+{
+    m_jointBreakEvents.clear();
+    if (m_jointSet.liveCount() == 0)
+    {
+        return;
+    }
+
+    // 先收集，再逐个删：删除会改槽位状态，不能在遍历里做
+    m_jointSet.forEachWithHandle([&](JointHandle handle, const Joint2& joint) {
+        if (!joint.broken)
+        {
+            return;
+        }
+        JointBreakEvent2 event;
+        event.handle = handle;
+        event.type = joint.type;
+        event.bodyA = joint.bodyA;
+        event.bodyB = joint.bodyB;
+        event.reaction = jointReaction(handle);
+        m_jointBreakEvents.push_back(event);
+    });
+
+    for (const JointBreakEvent2& event : m_jointBreakEvents)
+    {
+        removeJoint(event.handle);
+    }
 }
 
 void Scene2::computeContactEvents()

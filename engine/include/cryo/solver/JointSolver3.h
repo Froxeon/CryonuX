@@ -154,6 +154,8 @@ private:
     /// 岛区间：m_constraints 按岛排好，第 i 个岛占 [m_islandOffsets[i], m_islandOffsets[i+1])。
     std::vector<int> m_islandOffsets;
     Stats m_stats;
+    /// 当前子步长，反作用力换算（冲量 / h）要用。
+    Scalar m_h{Scalar(1) / Scalar(120)};
 };
 
 } // namespace cryo

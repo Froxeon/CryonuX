@@ -40,6 +40,8 @@ void initJoint(Joint3& joint, const JointDef3& def)
     joint.gearReferenceA = Rotation3{};
     joint.gearReferenceB = Rotation3{};
     joint.collideConnected = def.collideConnected;
+    joint.breakForce = def.breakForce;
+    joint.breakTorque = def.breakTorque;
     joint.impulse = Vec3::zero();
     joint.angularImpulse = Vec3::zero();
 }

@@ -7,6 +7,7 @@
 
 #include "cryo/collision/CollisionWorld.h"
 #include "cryo/core/Profiler.h"
+#include "cryo/debug/DebugDraw.h"
 #include "cryo/dynamics/Joint.h"
 #include "cryo/solver/ContactSolver.h"
 #include "cryo/solver/JointSolver.h"
@@ -155,6 +156,22 @@ public:
     Joint2* getJoint(JointHandle handle) { return m_jointSet.get(handle); }
     const Joint2* getJoint(JointHandle handle) const { return m_jointSet.get(handle); }
 
+    /// 关节在上一子步传给两侧刚体的力与力矩（N / N·m）。句柄失效时返回全零。
+    JointReaction2 jointReaction(JointHandle handle) const
+    {
+        const Joint2* joint = m_jointSet.get(handle);
+        if (joint == nullptr)
+        {
+            return JointReaction2{};
+        }
+        JointReaction2 reaction;
+        reaction.forceA = joint->reactionForceA;
+        reaction.torqueA = joint->reactionTorqueA;
+        reaction.forceB = joint->reactionForceB;
+        reaction.torqueB = joint->reactionTorqueB;
+        return reaction;
+    }
+
     void wakeBody(BodyHandle handle)
     {
         Body2* body = m_world.getBody(handle);
@@ -266,9 +283,19 @@ public:
 
     const SceneStats& stats() const { return m_stats; }
 
+    /// 上一个子步断掉的关节（阈值见 `JointDef2::setBreakForce`）。按槽位升序，每个子步重填。
+    const std::vector<JointBreakEvent2>& jointBreakEvents() const { return m_jointBreakEvents; }
+
+    /// 把形状线框、AABB、质心、接触点与法线、关节锚点翻译成线段与点，交给 sink 去画。
+    /// 只读、不分配、不改场景状态；调试层每帧调一次即可。
+    void debugDraw(DebugDrawSink2& sink, DebugDrawFlags flags = DebugDrawFlags::All) const;
+
 private:
     /// 不含 CCD 细分的单步：一帧物理的全部环节。
     void innerStep(Scalar h);
+
+    /// 拆掉本子步被判定断裂的关节（子步末尾统一处理，避免在迭代中销毁）。
+    void breakBrokenJoints();
 
     /// 与上一子步的流形表做差分，产出 Begin/Persist/End 事件。
     void computeContactEvents();
@@ -334,6 +361,7 @@ private:
     /// 本子步流形的排序副本（差分用，容量复用，零逐节点分配）。
     std::vector<std::pair<std::uint64_t, Manifold>> m_sortedManifolds;
     std::vector<ContactEvent2> m_contactEvents;
+    std::vector<JointBreakEvent2> m_jointBreakEvents;
     Profiler m_profiler;
     SceneStats m_stats;
 };

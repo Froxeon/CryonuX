@@ -284,6 +284,7 @@ void JointSolver3::prepare(JointSet3& joints, World3& world, Scalar h, const std
     m_constraints.clear();
     m_islandOffsets.clear();
     m_stats = Stats{};
+    m_h = h > Scalar(0) ? h : Scalar(1) / Scalar(120);
 
     joints.forEach([&](Joint3& joint) {
         Body3* bodyA = world.getBody(joint.bodyA);
@@ -652,22 +653,56 @@ void JointSolver3::solveVelocitiesOnce()
 
 void JointSolver3::writeBackImpulses()
 {
+    // 反作用力 = 冲量 / 子步长；只累速度迭代的冲量，位置修正不算物理力。
+    const Scalar invH = m_h > Scalar(kEpsilon) ? Scalar(1) / m_h : Scalar(0);
+
     for (Constraint& constraint : m_constraints)
     {
+        Vec3 forceA{};
+        Vec3 forceB{};
+        Vec3 torqueA{};
+        Vec3 torqueB{};
+
         for (int i = 0; i < constraint.rowCount; ++i)
         {
             const Row& row = constraint.rows[i];
-            if (row.slot < 0)
+            if (row.slot >= 0)
+            {
+                if (row.angular)
+                {
+                    constraint.joint->angularImpulse[row.slot] = row.impulse;
+                }
+                else
+                {
+                    constraint.joint->impulse[row.slot] = row.impulse;
+                }
+            }
+
+            const Scalar force = row.impulse * invH;
+            if (force == Scalar(0))
             {
                 continue;
             }
-            if (row.angular)
+            forceA += row.jvA * force;
+            forceB += row.jvB * force;
+            torqueA += row.jwA * force;
+            torqueB += row.jwB * force;
+        }
+
+        constraint.joint->reactionForceA = forceA;
+        constraint.joint->reactionForceB = forceB;
+        constraint.joint->reactionTorqueA = torqueA;
+        constraint.joint->reactionTorqueB = torqueB;
+
+        // 断裂判定：任一阈值被超过就打标记，由场景在子步末尾统一拆除
+        if (constraint.joint->breakForce > Scalar(0) || constraint.joint->breakTorque > Scalar(0))
+        {
+            const Scalar force = std::max(length(forceA), length(forceB));
+            const Scalar torque = std::max(length(torqueA), length(torqueB));
+            if ((constraint.joint->breakForce > Scalar(0) && force > constraint.joint->breakForce) ||
+                (constraint.joint->breakTorque > Scalar(0) && torque > constraint.joint->breakTorque))
             {
-                constraint.joint->angularImpulse[row.slot] = row.impulse;
-            }
-            else
-            {
-                constraint.joint->impulse[row.slot] = row.impulse;
+                constraint.joint->broken = true;
             }
         }
     }

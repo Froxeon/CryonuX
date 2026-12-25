@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "cryo/core/Profiler.h"
+#include "cryo/debug/DebugDraw.h"
 #include "cryo/collision3/BroadPhase3.h"
 #include "cryo/collision3/Manifold3.h"
 #include "cryo/collision3/Shape3.h"
@@ -56,6 +57,22 @@ public:
     bool removeJoint(JointHandle handle);
     Joint3* getJoint(JointHandle handle) { return m_jointSet.get(handle); }
     const Joint3* getJoint(JointHandle handle) const { return m_jointSet.get(handle); }
+
+    /// 关节在上一子步传给两侧刚体的力与力矩（N / N·m）。句柄失效时返回全零。
+    JointReaction3 jointReaction(JointHandle handle) const
+    {
+        const Joint3* joint = m_jointSet.get(handle);
+        if (joint == nullptr)
+        {
+            return JointReaction3{};
+        }
+        JointReaction3 reaction;
+        reaction.forceA = joint->reactionForceA;
+        reaction.forceB = joint->reactionForceB;
+        reaction.torqueA = joint->reactionTorqueA;
+        reaction.torqueB = joint->reactionTorqueB;
+        return reaction;
+    }
 
     void wakeBody(BodyHandle handle);
     void wakeAll();
@@ -159,6 +176,12 @@ public:
     /// 顺序固定（Begin/Persist 按配对 key 升序在前，End 按配对 key 升序在后），
     /// 因此事件序列与线程数无关。
     const std::vector<ContactEvent3>& contactEvents() const { return m_contactEvents; }
+
+    /// 上一个子步断掉的关节（阈值见 `JointDef3::setBreakForce`）。按槽位升序，每个子步重填。
+    const std::vector<JointBreakEvent3>& jointBreakEvents() const { return m_jointBreakEvents; }
+
+    /// 把形状线框、AABB、质心、接触点与法线、关节锚点翻译成线段与点，交给 sink 去画。
+    void debugDraw(DebugDrawSink3& sink, DebugDrawFlags flags = DebugDrawFlags::All) const;
 
     // ---------------- 快照（阶段八）：二进制存档 ----------------
 
@@ -296,6 +319,9 @@ private:
     /// 所以一次归并走完，O(n) 且顺序确定。
     void computeContactEvents();
 
+    /// 拆掉本子步被判定断裂的关节（子步末尾统一处理，避免在迭代中销毁）。
+    void breakBrokenJoints();
+
     void rebuildJointFilter();
     World3 m_world;
     std::vector<ShapeSlot> m_shapes; ///< 按 body 槽位索引排布
@@ -309,6 +335,7 @@ private:
     std::vector<std::pair<std::uint64_t, Manifold3>> m_previousManifolds;
     /// 本子步派发的事件（见 contactEvents()）。
     std::vector<ContactEvent3> m_contactEvents;
+    std::vector<JointBreakEvent3> m_jointBreakEvents;
     std::vector<std::pair<ColliderId, ColliderId>> m_pairs;
     /// 并行宽相的分段缓冲：每段写自己的，最后按段序归并再排一次
     std::vector<std::vector<std::pair<ColliderId, ColliderId>>> m_pairBuffers;

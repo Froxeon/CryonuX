@@ -69,6 +69,11 @@ struct JointDef2
     /// 被关节连起来的两块是否还互相碰撞。默认否：它们本来就贴着，算接触只会互相顶开。
     bool collideConnected{false};
 
+    /// 断裂阈值：0 表示该项永不折断。任一阈值被超过，关节在本子步末尾被拆除。
+    /// 线性阈值比的是两侧反作用力里较大的那个（N），角向阈值比的是较大的力矩（N·m）。
+    Scalar breakForce{0};
+    Scalar breakTorque{0};
+
     /// Pulley 的两个固定端（世界坐标）与两侧绳长比；Gear 只用 ratio（传动比，啮合齿轮取负数）。
     Vec2 groundAnchorA{};
     Vec2 groundAnchorB{};
@@ -142,6 +147,46 @@ struct JointDef2
         ratio = radius;
         return *this;
     }
+
+    /// 设置断裂阈值：反作用力超过 linearForce（N）或力矩超过 angularTorque（N·m）时，
+    /// 关节在本子步末尾被拆除。任一项传 0 表示该项不判。
+    JointDef2& setBreakForce(Scalar linearForce, Scalar angularTorque = Scalar(0))
+    {
+        breakForce = linearForce;
+        breakTorque = angularTorque;
+        return *this;
+    }
+};
+
+/// 关节反作用力：上一子步速度迭代里，关节通过约束行传给两侧刚体的力与力矩。
+///
+/// 口径是"力 / 力矩"而不是冲量：内部累积冲量除以子步长后返回，所以数值直接就是 N 与 N·m，
+/// 与刚体质量、重力无关，可以直接拿来判破坏、驱音效、画受力箭头。
+/// 注意两点：
+///   - 只含速度迭代的结果，不含位置修正（后者是为了消漂移的几何项，不是物理力）；
+///   - 是"上一子步"的瞬时值，`Scene2::subStep` 每次都会覆盖。
+struct JointReaction2
+{
+    /// 关节作用在 A 上的力（N）与力矩（N·m，逆时针为正）。
+    Vec2 forceA{};
+    Scalar torqueA{0};
+    /// 关节作用在 B 上的力（N）与力矩（N·m）。等值约束下与 A 侧等大反向。
+    Vec2 forceB{};
+    Scalar torqueB{0};
+};
+
+/// 一条关节断裂事件：谁断了、断在什么受力上。
+///
+/// 和接触事件一样按固定子步派发：`Scene2::jointBreakEvents()` 在每个子步末尾被重填，
+/// 关节已经在这一步末尾从关节表里删掉，句柄随即失效。
+struct JointBreakEvent2
+{
+    JointHandle handle{};
+    JointType type{JointType::Distance};
+    BodyHandle bodyA{};
+    BodyHandle bodyB{};
+    /// 断开那一刻的受力（就是触发阈值的那个值）。
+    JointReaction2 reaction{};
 };
 
 /// 关节运行时状态。
@@ -189,6 +234,18 @@ struct Joint2
     Scalar impulse2{0};
     Scalar impulse3{0};
 
+    /// 上一子步的反作用力（N / N·m），由求解器写回，见 JointReaction2。
+    Vec2 reactionForceA{};
+    Scalar reactionTorqueA{0};
+    Vec2 reactionForceB{};
+    Scalar reactionTorqueB{0};
+
+    /// 断裂阈值（见 JointDef2::setBreakForce），随关节一起入档。
+    Scalar breakForce{0};
+    Scalar breakTorque{0};
+    /// 求解器判出本子步已超过阈值；场景在子步末尾处理完就清掉。只在内部流转。
+    bool broken{false};
+
     bool alive{false};
     std::uint32_t id{0};
 };
@@ -234,6 +291,20 @@ public:
             if (slot.alive)
             {
                 fn(slot.joint);
+            }
+        }
+    }
+
+    /// 与 forEach 相同，但一并给出句柄。断裂处理要"先收集句柄、再逐个删"，走这个。
+    template <typename Fn>
+    void forEachWithHandle(Fn&& fn)
+    {
+        for (std::size_t i = 0; i < m_slots.size(); ++i)
+        {
+            Slot& slot = m_slots[i];
+            if (slot.alive)
+            {
+                fn(JointHandle{static_cast<std::uint32_t>(i), slot.generation}, slot.joint);
             }
         }
     }

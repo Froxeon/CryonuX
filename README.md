@@ -25,7 +25,7 @@ C++23 刚体物理引擎，同时支持 2D 与 3D，零第三方依赖。
 cmake -S . -B build\vs2026 --preset vs2026
 cmake --build build\vs2026 --config RelWithDebInfo --parallel
 
-# 单元测试（299 条）
+# 单元测试（325 条）
 .\build\vs2026\tests\RelWithDebInfo\cryo_tests.exe
 
 # 场景基准 + 预算判定
@@ -39,31 +39,31 @@ cmake --build build\vs2026 --config RelWithDebInfo --parallel
 ```cpp
 #include <cryo/cryonux.h>
 
-using namespace cryo;
-
 int main()
 {
-    Scene3 scene;
+    cryo::Scene3 scene;
     scene.setThreadCount(4);
 
-    const Shape3 groundShape = Shape3::makeBox(Vec3(Scalar(8), Scalar(0.5), Scalar(8)));
-    BodyDef3 ground;
-    ground.setType(BodyType::Static).setPosition(Vec3(Scalar(0), Scalar(-0.5), Scalar(0)));
-    const BodyHandle floorHandle = scene.createBody(ground);
+    const cryo::Shape3 groundShape =
+        cryo::Shape3::makeBox(cryo::Vec3(cryo::Scalar(8), cryo::Scalar(0.5), cryo::Scalar(8)));
+    cryo::BodyDef3 ground;
+    ground.setType(cryo::BodyType::Static)
+        .setPosition(cryo::Vec3(cryo::Scalar(0), cryo::Scalar(-0.5), cryo::Scalar(0)));
+    const cryo::BodyHandle floorHandle = scene.createBody(ground);
     scene.setShape(floorHandle, groundShape);
 
-    const Shape3 boxShape = Shape3::makeBox(Scalar(0.5), Scalar(0.5), Scalar(0.5));
-    BodyDef3 box;
-    box.setType(BodyType::Dynamic)
-        .setPosition(Vec3(Scalar(0), Scalar(1.2), Scalar(0)))
-        .setMassData(computeMass(boxShape, Scalar(400)))
-        .setMaterial(Scalar(0.6), Scalar(0));
-    const BodyHandle boxHandle = scene.createBody(box);
+    const cryo::Shape3 boxShape = cryo::Shape3::makeBox(cryo::Scalar(0.5), cryo::Scalar(0.5), cryo::Scalar(0.5));
+    cryo::BodyDef3 box;
+    box.setType(cryo::BodyType::Dynamic)
+        .setPosition(cryo::Vec3(cryo::Scalar(0), cryo::Scalar(1.2), cryo::Scalar(0)))
+        .setMassData(cryo::computeMass(boxShape, cryo::Scalar(400)))
+        .setMaterial(cryo::Scalar(0.6), cryo::Scalar(0));
+    const cryo::BodyHandle boxHandle = scene.createBody(box);
     scene.setShape(boxHandle, boxShape);
 
     for (int i = 0; i < 600; ++i)
     {
-        scene.step(Scalar(1.0) / Scalar(60));
+        scene.step(cryo::Scalar(1.0) / cryo::Scalar(60));
     }
 }
 ```
@@ -73,30 +73,29 @@ int main()
 ```cpp
 #include <cryo/cryonux.h>
 
-using namespace cryo;
-
 int main()
 {
-    Scene2 scene;
+    cryo::Scene2 scene;
 
-    const Shape groundShape = Shape::makeBox(Scalar(8), Scalar(0.5));
-    BodyDef2 ground;
-    ground.setType(BodyType::Static).setPosition(Vec2(Scalar(0), Scalar(-0.5)));
-    const BodyHandle floorHandle = scene.createBody(ground);
+    const cryo::Shape groundShape = cryo::Shape::makeBox(cryo::Scalar(8), cryo::Scalar(0.5));
+    cryo::BodyDef2 ground;
+    ground.setType(cryo::BodyType::Static)
+        .setPosition(cryo::Vec2(cryo::Scalar(0), cryo::Scalar(-0.5)));
+    const cryo::BodyHandle floorHandle = scene.createBody(ground);
     scene.setShape(floorHandle, groundShape);
 
-    const Shape boxShape = Shape::makeBox(Scalar(0.5), Scalar(0.5));
-    BodyDef2 box;
-    box.setType(BodyType::Dynamic)
-        .setPosition(Vec2(Scalar(0), Scalar(1.2)))
-        .setMassData(boxMassData2D(Scalar(1), Scalar(1), Scalar(400)))
-        .setMaterial(Scalar(0.6), Scalar(0));
-    const BodyHandle boxHandle = scene.createBody(box);
+    const cryo::Shape boxShape = cryo::Shape::makeBox(cryo::Scalar(0.5), cryo::Scalar(0.5));
+    cryo::BodyDef2 box;
+    box.setType(cryo::BodyType::Dynamic)
+        .setPosition(cryo::Vec2(cryo::Scalar(0), cryo::Scalar(1.2)))
+        .setMassData(cryo::boxMassData2D(cryo::Scalar(1), cryo::Scalar(1), cryo::Scalar(400)))
+        .setMaterial(cryo::Scalar(0.6), cryo::Scalar(0));
+    const cryo::BodyHandle boxHandle = scene.createBody(box);
     scene.setShape(boxHandle, boxShape);
 
     for (int i = 0; i < 600; ++i)
     {
-        scene.step(Scalar(1.0) / Scalar(60));
+        scene.step(cryo::Scalar(1.0) / cryo::Scalar(60));
     }
 }
 ```
@@ -200,6 +199,96 @@ cryo::Shape3 pebble = cryo::Shape3::makeHullCylinder(8, cryo::Scalar(0.5), cryo:
 
 凸包的体积、质心、惯量张量由面多边形扇形分解算出，`computeMass` 按体积乘密度给质量；凸包参与的碰撞对走"面法线 SAT + 参考面裁剪"，所以能给出 4 点接触、能稳定堆叠，不靠 EPA 猜方向。
 
+## 关节反作用力
+
+每个关节都会报告它在上一个子步传给两侧刚体的力与力矩，单位直接是 N 与 N·m（求解器内部把速度迭代累积的冲量除以子步长）：
+
+```cpp
+const cryo::JointReaction2 hinge = scene2.jointReaction(hingeHandle);   // forceA / forceB 是 Vec2，torqueA / torqueB 是标量
+const cryo::JointReaction3 lift = scene3.jointReaction(liftHandle);     // 四个都是 Vec3
+
+// 超过阈值就把关节拆掉：吊索被拉断、螺栓被剪断
+if (length(scene3.jointReaction(liftHandle).forceB) > cryo::Scalar(1500))
+{
+    scene3.removeJoint(liftHandle);
+}
+```
+
+口径上有三条约定，用之前需要知道：
+
+- **只含速度迭代**。位置修正改的是几何漂移，不是物理力，所以不计入；因此这个值可以放心当"载荷"用。
+- **每子步覆盖**。`step` 内部会跑多个子步，读到的总是最后一个子步的值；要逐子步观察就自己调 `subStep`。
+- **关节睡着就停更**。两端都休眠时求解器不建约束行，值会停在入睡前的最后一步。
+
+若关节是等值约束（距离、铰链、焊接），两侧等大反向：`forceA ≈ -forceB`。传动关节则体现传动关系——齿轮满足 `torqueB ≈ -torqueA / ratio`，齿条-齿轮满足 `torqueB ≈ -半径 × (forceA 沿齿条轴的分量)`，滑轮两侧按 `ratio` 分力。`Joint2::impulse0..3` / `Joint3::impulse` 里存的仍是原始冲量（跨帧预热用），和这个力不是一回事。
+
+## 可断关节
+
+把上面的"读力、自己判断、自己拆"交给引擎：给关节设一对阈值，超了它自己断，并给你一条事件。
+
+```cpp
+cryo::JointDef3 rope;
+rope.type = cryo::JointType3::Distance;
+rope.setBodies(crane, hook).setAnchors(cryo::Vec3::zero(), cryo::Vec3::zero()).setLength(cryo::Scalar(4));
+rope.setBreakForce(cryo::Scalar(1500), cryo::Scalar(800)); // 1500 N 的拉力、800 N·m 的力矩，任一项超了就断
+// 只关心拉力：rope.setBreakForce(cryo::Scalar(1500))，力矩项保持 0 = 不判
+
+const cryo::JointHandle ropeHandle = scene3.addJoint(rope);
+
+scene3.step(dt);
+for (const cryo::JointBreakEvent3& event : scene3.jointBreakEvents())
+{
+    spawnDebris(event.bodyA, event.bodyB);   // 断了：绳子的两端、断开时的受力都在事件里
+}
+```
+
+口径与上面反作用力一节完全对齐，外加四条：
+
+- **哪个超判哪个**。力阈值比两侧反作用力里较大的那个 `|F|`，力矩阈值比较大的 `|τ|`；任一项传 0（默认）表示该项不判，两个都传 0 等于永不折断。
+- **子步末尾拆，不在迭代中间拆**。求解器手里还攥着这个关节的约束行，只打标记；场景在整岛休眠之后、接触事件之前统一拆除。所以断开的那一个子步它仍然参与求解，从下一个子步起彻底消失。
+- **事件按子步派发**。`jointBreakEvents()` 每个子步重填，顺序是关节槽位升序；和接触事件一样，线程数不影响顺序。事件里的 `handle` 在那一刻已经失效——要查关节本身，请在事件里读 `type / bodyA / bodyB / reaction`。
+- **阈值入档**。`breakForce / breakTorque` 随快照一起存取，装载后照样会断；`broken` 是瞬态标记，不入档。
+
+`solver_lab` Demo 10 与 `sandbox3d` 的 `J` 键（`--demo break`）是用法的最小样本，`tests/joints2/Joint2BreakTests.cpp`、`tests/joints3/Joint3BreakTests.cpp` 覆盖阈值语义与入档。
+
+## 调试绘制
+
+引擎不碰任何图形 API，只把"该画什么"算出来，吐成线段和点，怎么画由接收端决定。你要做的就两件事：写一个 sink、选一组标志。
+
+```cpp
+class ConsoleSink3 final : public cryo::DebugDrawSink3
+{
+public:
+    void line(const cryo::Vec3& a, const cryo::Vec3& b, cryo::DebugColor color) override
+    {
+        drawLine(a, b, color.r, color.g, color.b, color.a);   // 换成你自己的渲染器
+    }
+
+    void point(const cryo::Vec3& p, cryo::Scalar size, cryo::DebugColor color) override
+    {
+        drawCross(p, size, color.r, color.g, color.b, color.a);
+    }
+};
+
+ConsoleSink3 sink;
+scene3.debugDraw(sink, cryo::DebugDrawFlags::Joints | cryo::DebugDrawFlags::Contacts);
+```
+
+```cpp
+enum class cryo::DebugDrawFlags : std::uint32_t
+{
+    None, Shapes, Aabbs, CentersOfMass, Contacts, Joints, All
+};
+```
+
+- **`Shapes` 是线框近似**。2D 圆画成 16 边形、多边形按边画；3D 盒 12 条棱、球画三圈正交大圆（48 段）、胶囊两圈 + 4 条母线、凸包按"两点共面"判边（不做预计算边表，凸包一帧几个时够用）。
+- **`Contacts` 是接触点 + 法线箭头**。箭头长度固定 0.25 m（2D 世界单位），方向就是 `manifold.normal`，看穿模时最直接。
+- **`Joints` 是锚点连线 + 两个锚点**；滑轮额外画固定端到悬挂体的两段绳。铰链/滑轨/齿轮不画额外示意图，靠两块体的相对位姿就能看懂。
+- **`point` 的 `size` 是建议直径**，接收端该按自己相机距离放大，否则远处看不见、近处糊满屏。
+- **只读**。`debugDraw` 是 `const`，不改场景，可以在暂停时每帧调；它自己走 `slotCount()` / `handleAt()` 遍历，不依赖 `forEachBody`。
+
+`cryo_sandbox3d` 里 `B` 切 AABB、`O` 切接触点、`M` 切质心，关节线常开；离屏出图用 `--debug "aabb,contacts,com"`。2D 侧 `cryo_solver_lab` 同样用这三个键与 `--debug` 走 `Scene2::debugDraw`；`cryo_sandbox2d` 只用底层 `World2`（自己维护 Actor 列表与画刷），不接这一层。数字口径由 `tests/debug/DebugDrawTests.cpp` 锁住（盒 4/12 条、圆 16 段、球 48 段、标志过滤、接触法线朝向、关节 1 线 2 点）。
+
 ## 分层
 
 | 层 | 目录 | 内容 |
@@ -211,6 +300,7 @@ cryo::Shape3 pebble = cryo::Shape3::makeHullCylinder(8, cryo::Scalar(0.5), cryo:
 | 求解器 | `cryo/solver` | 接触求解（块求解 + 按岛深度加码）、关节求解、建岛与睡眠管理 |
 | 世界 | `cryo/world` | `Scene2` / `Scene3`、接触事件、传感器、碰撞层、快照、统计 |
 | 查询 | `cryo/query` | 射线、形状查询 |
+| 调试 | `cryo/debug` | `DebugDrawFlags`、`DebugDrawSink2` / `DebugDrawSink3`、`Scene2::debugDraw` / `Scene3::debugDraw`（只算线段与点，不碰图形 API） |
 | 高层组件 | `cryo/modules` | 2D：链条、角色控制器、车辆；3D：布娃娃、角色控制器、射线车轮车辆 |
 
 对外只需 `#include <cryo/cryonux.h>`。
@@ -260,7 +350,7 @@ scene3.loadSnapshot(blob.data(), blob.size());   // 读回后仿真逐位继续
 ## 测试与基准
 
 ```powershell
-# 四个配置全部为 299 条用例
+# 四个配置全部为 325 条用例
 .\build\vs2026\tests\RelWithDebInfo\cryo_tests.exe
 .\build\vs2026\tests\Debug\cryo_tests.exe
 .\build\gcc_tests.exe            # GCC float
@@ -303,9 +393,19 @@ ctest -C RelWithDebInfo -L perf --output-on-failure
 | `P` / `N` | 暂停 / 单步 |
 | `G` / `E` / `C` / `R` | 关重力 / 爆炸 / 清空动态体 / 重置场景 |
 | `T` / `V` / `U` / `K` / `L` | 生成布娃娃 / 生成车辆 / 生成滑轮组 / 生成齿轮传动 / 生成齿条传动 |
+| `J` | 生成可断绳平台（四根 2500 N 的绳吊着平台，重球砸下来把绳拉断） |
+| `B` / `O` / `M` | 叠加显示 AABB / 接触点与法线 / 质心（关节线常开） |
 | `F11` / `H` / `Esc` | 全屏 / 帮助 / 退出 |
 
-`--shot <路径> --seconds N --camera "yaw,pitch,distance" --demo ragdoll|vehicle|both|pulley|gears|rack [--stats]` 可离屏出图，用于无窗口截图与回归对比。
+`--shot <路径> --seconds N --camera "yaw,pitch,distance" --demo ragdoll|vehicle|both|pulley|gears|rack|break [--stats] [--debug "aabb,contacts,com"]` 可离屏出图，用于无窗口截图与回归对比。关节线走 `Scene3::debugDraw` 常开，所以"吊着"的东西看得出绳在哪；`--debug` 与 `B` / `O` / `M` 三个键等价。
+
+2D 求解实验室（`cryo_solver_lab.exe`）是十个固定场景的循环，键 `1`–`9` `0` 切换，`B` / `O` / `M` 叠加 AABB / 接触点与法线 / 质心，`--demo N --steps M --screenshot <路径> [--debug "aabb,contacts,com"]` 离屏出图：
+
+| 序号 | 场景 |
+|---|---|
+| 1–6 | 箱塔入睡 / 金字塔 / 摩擦斜坡 / 弹性球 / 关节链 / CCD 子弹 |
+| 7–9 | 滑轮 / 齿轮传动 / 齿条-齿轮 |
+| 10 | 可断绳：木板吊在两根 1200 N 的绳上，重球砸下来把绳拉断，木板连球一起落地 |
 
 ## 在外部项目中使用
 
@@ -377,32 +477,32 @@ endif()
 
 #include <cryo/cryonux.h>
 
-using namespace cryo;
-
 int main()
 {
-    Scene3 scene;
+    cryo::Scene3 scene;
     scene.setThreadCount(4);
 
-    BodyDef3 ground;
-    ground.setType(BodyType::Static).setPosition(Vec3(Scalar(0), Scalar(-0.5), Scalar(0)));
-    scene.setShape(scene.createBody(ground), Shape3::makeBox(Vec3(Scalar(8), Scalar(0.5), Scalar(8))));
+    cryo::BodyDef3 ground;
+    ground.setType(cryo::BodyType::Static)
+        .setPosition(cryo::Vec3(cryo::Scalar(0), cryo::Scalar(-0.5), cryo::Scalar(0)));
+    scene.setShape(scene.createBody(ground),
+                   cryo::Shape3::makeBox(cryo::Vec3(cryo::Scalar(8), cryo::Scalar(0.5), cryo::Scalar(8))));
 
-    const Shape3 boxShape = Shape3::makeBox(Scalar(0.5), Scalar(0.5), Scalar(0.5));
-    BodyDef3 box;
-    box.setType(BodyType::Dynamic)
-        .setPosition(Vec3(Scalar(0), Scalar(1.2), Scalar(0)))
-        .setMassData(computeMass(boxShape, Scalar(400)))
-        .setMaterial(Scalar(0.6), Scalar(0));
-    const BodyHandle boxHandle = scene.createBody(box);
+    const cryo::Shape3 boxShape = cryo::Shape3::makeBox(cryo::Scalar(0.5), cryo::Scalar(0.5), cryo::Scalar(0.5));
+    cryo::BodyDef3 box;
+    box.setType(cryo::BodyType::Dynamic)
+        .setPosition(cryo::Vec3(cryo::Scalar(0), cryo::Scalar(1.2), cryo::Scalar(0)))
+        .setMassData(cryo::computeMass(boxShape, cryo::Scalar(400)))
+        .setMaterial(cryo::Scalar(0.6), cryo::Scalar(0));
+    const cryo::BodyHandle boxHandle = scene.createBody(box);
     scene.setShape(boxHandle, boxShape);
 
     for (int i = 0; i < 300; ++i)
     {
-        scene.step(Scalar(1.0) / Scalar(60));
+        scene.step(cryo::Scalar(1.0) / cryo::Scalar(60));
     }
 
-    const Vec3 position = scene.worldPosition(boxHandle);
+    const cryo::Vec3 position = scene.worldPosition(boxHandle);
     std::printf("box y = %.4f  contacts = %d\n", static_cast<double>(position[1]), scene.stats().contactPoints);
 
     std::vector<std::uint8_t> blob;
@@ -475,7 +575,7 @@ engine/src/               实现
 apps/sandbox2d|sandbox3d  交互式沙盒
 apps/collision_lab        碰撞调试实验室（逐对几何可视化）
 apps/solver_lab           求解器实验室（收敛过程可视化，Demo 7 是 2D 滑轮、Demo 8 是 2D 齿轮传动、Demo 9 是 2D 齿条传动）
-tests/                    单元测试（299 条）
+tests/                    单元测试（325 条）
 benchmarks/               场景基准与性能预算
 cmake/                    警示选项、包配置、使用方冒烟工程
 ```
@@ -500,6 +600,9 @@ cmake/                    警示选项、包配置、使用方冒烟工程
 | 十四 | 2D 齿轮关节：`θB - ratio·θA` 守恒的一行角向约束、传动比与目标值入档、求解器实验室 Demo 8 | 完成 |
 | 十五 | 3D 齿轮关节：两体各带局部轴、相位解卷绕的 `phaseB - ratio·phaseA` 约束、相位与零位姿态入档、沙盒 `K` 键传动演示 | 完成 |
 | 十六 | 齿条-齿轮关节（2D/3D）：平移 + 角向的混合约束行、按弧长守恒、齿条零位与齿轮零位角入档、2D 齿轮改用连续相位、求解器实验室 Demo 9 与沙盒 `L` 键 | 完成 |
+| 十七 | 关节反作用力：速度迭代冲量 ÷ 子步长写回 `Joint2/Joint3`、`Scene2/Scene3::jointReaction` 返回两侧力与力矩、等值约束与传动关节的关系式入文档 | 完成 |
+| 十八 | 可断关节：`setBreakForce(力, 力矩)` 阈值、求解器打标记 + 子步末尾统一拆除、`jointBreakEvents()` 按子步派发、阈值入档、2D 求解实验室 Demo 10 | 完成 |
+| 十九 | 调试绘制：`Scene2::debugDraw` / `Scene3::debugDraw` + sink 抽象，形状线框 / AABB / 质心 / 接触点与法线 / 关节，3D 沙盒 B、O、M 三个叠加开关 | 完成 |
 
 ## 变更记录
 

@@ -143,6 +143,8 @@ void Scene3::saveSnapshot(std::vector<std::uint8_t>& out) const
         writer.vec3(joint.groundAnchorA);
         writer.vec3(joint.groundAnchorB);
         writer.scalar(joint.ratio);
+        writer.scalar(joint.breakForce);
+        writer.scalar(joint.breakTorque);
         // 齿轮：B 侧轴、两侧的轴零位姿态与连续相位
         writer.vec3(joint.localAxisB);
         writer.quat(joint.gearReferenceA);
@@ -346,6 +348,7 @@ bool Scene3::loadSnapshot(const std::uint8_t* data, std::size_t size)
             !reader.scalar(def.upperLimit) || !reader.u8(enableMotor) || !reader.scalar(def.motorSpeed) ||
             !reader.scalar(def.motorForce) || !reader.scalar(referenceAngle) ||
             !reader.vec3(def.groundAnchorA) || !reader.vec3(def.groundAnchorB) || !reader.scalar(def.ratio) ||
+            !reader.scalar(def.breakForce) || !reader.scalar(def.breakTorque) ||
             !reader.vec3(localAxisB) || !reader.quat(gearReferenceA) || !reader.quat(gearReferenceB) ||
             !reader.scalar(phaseA) || !reader.scalar(phaseB) ||
             !reader.vec3(impulse) || !reader.vec3(angularImpulse))
