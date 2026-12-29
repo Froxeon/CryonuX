@@ -60,6 +60,10 @@ struct JointDef2
     Scalar lowerLimit{0};
     Scalar upperLimit{0};
 
+    /// 限位软化：0 表示硬限位（撞上就停）；大于 0 时按这个频率（Hz）与阻尼比做成软限位。
+    Scalar limitFrequency{0};
+    Scalar limitDamping{Scalar(1)};
+
     bool enableMotor{false};
     /// 马达目标速度：Revolute 是角速度（rad/s），Prismatic 是线速度（m/s）。
     Scalar motorSpeed{0};
@@ -110,6 +114,15 @@ struct JointDef2
         enableLimit = true;
         lowerLimit = lower;
         upperLimit = upper;
+        return *this;
+    }
+
+    /// 把已设的限位做成软限位：frequencyHz 越小越软，dampingRatio 取 1 是临界阻尼。
+    /// frequencyHz 传 0 退回硬限位。
+    JointDef2& setLimitSoftness(Scalar frequencyHz, Scalar dampingRatio = Scalar(1))
+    {
+        limitFrequency = frequencyHz;
+        limitDamping = dampingRatio;
         return *this;
     }
 
@@ -209,6 +222,10 @@ struct Joint2
     bool enableLimit{false};
     Scalar lowerLimit{0};
     Scalar upperLimit{0};
+
+    /// 限位软化参数（见 JointDef2::setLimitSoftness）：0 表示硬限位。
+    Scalar limitFrequency{0};
+    Scalar limitDamping{Scalar(1)};
 
     bool enableMotor{false};
     Scalar motorSpeed{0};

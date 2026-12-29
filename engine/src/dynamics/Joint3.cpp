@@ -28,10 +28,17 @@ void initJoint(Joint3& joint, const JointDef3& def)
     joint.enableLimit = def.enableLimit;
     joint.lowerLimit = def.lowerLimit;
     joint.upperLimit = def.upperLimit;
+    joint.limitFrequency = def.limitFrequency;
+    joint.limitDamping = def.limitDamping;
     joint.enableMotor = def.enableMotor;
     joint.motorSpeed = def.motorSpeed;
     joint.motorForce = def.motorForce;
     joint.referenceAngle = Scalar(0);
+    joint.enableConeLimit = def.enableConeLimit;
+    joint.coneHalfAngle = def.coneHalfAngle;
+    joint.enableTwistLimit = def.enableTwistLimit;
+    joint.twistLower = def.twistLower;
+    joint.twistUpper = def.twistUpper;
     joint.groundAnchorA = def.groundAnchorA;
     joint.groundAnchorB = def.groundAnchorB;
     joint.ratio = def.ratio;

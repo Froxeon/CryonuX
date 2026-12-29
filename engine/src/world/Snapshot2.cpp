@@ -14,7 +14,7 @@ using snapshot_detail::Reader;
 using snapshot_detail::Writer;
 
 constexpr char kMagic[8] = {'C', 'R', 'Y', 'O', 'S', 'N', 'P', '2'};
-constexpr std::uint32_t kFormatVersion = 1;
+constexpr std::uint32_t kFormatVersion = 3;
 
 /// 形状标签：0 表示这个体没有形状（自由体），其余是 ShapeType + 1。
 std::uint8_t encodeShapeKind(const Shape* shape)
@@ -132,6 +132,9 @@ void Scene2::saveSnapshot(std::vector<std::uint8_t>& out) const
         writer.scalar(joint.ratio);
         writer.scalar(joint.breakForce);
         writer.scalar(joint.breakTorque);
+        // 限位软化参数：不存的话装载后限位会突然从软变硬
+        writer.scalar(joint.limitFrequency);
+        writer.scalar(joint.limitDamping);
         // 连续相位：齿轮与齿条-齿轮靠它跨圈比较转角，不存的话装载后会在 ±π 处打结
         writer.scalar(joint.phaseA);
         writer.scalar(joint.phaseB);
@@ -140,6 +143,38 @@ void Scene2::saveSnapshot(std::vector<std::uint8_t>& out) const
         writer.scalar(joint.impulse1);
         writer.scalar(joint.impulse2);
         writer.scalar(joint.impulse3);
+    });
+
+    // 软体：粒子位置/速度/逆质量 + 每条杆的静止长度与柔度 + 接触参数。
+    // 逆质量按原值存而不是折成质量：1 / (1 / m) 在 float 下未必回到 m，
+    // 差一个末位就足以让"装载后接着跑"的轨迹和存档前分叉。
+    writer.u32(static_cast<std::uint32_t>(m_softBodies.liveCount()));
+    m_softBodies.forEach([&writer](const SoftBody2& soft) {
+        const int subSteps = soft.config.subSteps > 0 ? soft.config.subSteps : 1;
+        writer.u8(static_cast<std::uint8_t>(subSteps > 255 ? 255 : subSteps));
+        writer.scalar(soft.config.damping);
+        writer.scalar(soft.contactRadius);
+        writer.scalar(soft.friction);
+        writer.scalar(soft.contactMaxVelocity);
+
+        writer.u32(static_cast<std::uint32_t>(soft.particleCount()));
+        for (int i = 0; i < soft.particleCount(); ++i)
+        {
+            const SoftParticle2& particle = soft.particle(i);
+            writer.vec2(particle.position);
+            writer.vec2(particle.velocity);
+            writer.scalar(particle.inverseMass);
+        }
+
+        writer.u32(static_cast<std::uint32_t>(soft.constraintCount()));
+        for (int i = 0; i < soft.constraintCount(); ++i)
+        {
+            const SoftDistance2& distance = soft.distance(i);
+            writer.u32(static_cast<std::uint32_t>(distance.a));
+            writer.u32(static_cast<std::uint32_t>(distance.b));
+            writer.scalar(distance.restLength);
+            writer.scalar(distance.compliance);
+        }
     });
 }
 
@@ -151,7 +186,7 @@ bool Scene2::loadSnapshot(const std::uint8_t* data, std::size_t size)
     }
     // 只往空场景里装：槽位、代际、宽相代理都要从零开始，
     // 而"清空场景"是另一件事（谁的东西谁负责清），这里不替调用方做。
-    if (m_world.bodyCount() != 0 || m_jointSet.liveCount() != 0)
+    if (m_world.bodyCount() != 0 || m_jointSet.liveCount() != 0 || m_softBodies.liveCount() != 0)
     {
         return false;
     }
@@ -308,6 +343,7 @@ bool Scene2::loadSnapshot(const std::uint8_t* data, std::size_t size)
             !reader.u8(enableMotor) || !reader.scalar(def.motorSpeed) || !reader.scalar(def.motorForce) ||
             !reader.u8(collideConnected) || !reader.vec2(def.groundAnchorA) || !reader.vec2(def.groundAnchorB) ||
             !reader.scalar(def.ratio) || !reader.scalar(def.breakForce) || !reader.scalar(def.breakTorque) ||
+            !reader.scalar(def.limitFrequency) || !reader.scalar(def.limitDamping) ||
             !reader.scalar(phaseA) || !reader.scalar(phaseB) ||
             !reader.scalar(impulse0) || !reader.scalar(impulse1) ||
             !reader.scalar(impulse2) || !reader.scalar(impulse3))
@@ -334,6 +370,73 @@ bool Scene2::loadSnapshot(const std::uint8_t* data, std::size_t size)
             joint->impulse2 = impulse2;
             joint->impulse3 = impulse3;
         }
+    }
+
+    std::uint32_t softCount = 0;
+    if (!reader.u32(softCount))
+    {
+        return false;
+    }
+    for (std::uint32_t index = 0; index < softCount; ++index)
+    {
+        std::uint8_t subSteps = 0;
+        Scalar damping = 0;
+        Scalar contactRadius = 0;
+        Scalar friction = 0;
+        Scalar contactMaxVelocity = 0;
+        if (!reader.u8(subSteps) || !reader.scalar(damping) || !reader.scalar(contactRadius) ||
+            !reader.scalar(friction) || !reader.scalar(contactMaxVelocity))
+        {
+            return false;
+        }
+
+        SoftBody2 soft;
+        soft.clear();
+        soft.config.subSteps = subSteps > 0 ? static_cast<int>(subSteps) : 1;
+        soft.config.damping = damping;
+        soft.contactRadius = contactRadius;
+        soft.friction = friction;
+        soft.contactMaxVelocity = contactMaxVelocity;
+
+        std::uint32_t particleCount = 0;
+        if (!reader.u32(particleCount))
+        {
+            return false;
+        }
+        for (std::uint32_t i = 0; i < particleCount; ++i)
+        {
+            SoftParticle2 particle;
+            if (!reader.vec2(particle.position) || !reader.vec2(particle.velocity) ||
+                !reader.scalar(particle.inverseMass))
+            {
+                return false;
+            }
+            soft.addParticle(particle.position);
+            soft.restoreParticle(static_cast<int>(i), particle);
+        }
+
+        std::uint32_t constraintCount = 0;
+        if (!reader.u32(constraintCount))
+        {
+            return false;
+        }
+        for (std::uint32_t i = 0; i < constraintCount; ++i)
+        {
+            std::uint32_t a = 0;
+            std::uint32_t b = 0;
+            Scalar restLength = 0;
+            Scalar compliance = 0;
+            if (!reader.u32(a) || !reader.u32(b) || !reader.scalar(restLength) || !reader.scalar(compliance))
+            {
+                return false;
+            }
+            if (soft.addDistance(static_cast<int>(a), static_cast<int>(b), restLength, compliance) < 0)
+            {
+                return false;
+            }
+        }
+
+        m_softBodies.create(std::move(soft));
     }
 
     // 关节表的"不碰撞配对"由 addJoint 增量重建，这里再兜一次保证与存档一致

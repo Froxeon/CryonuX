@@ -24,6 +24,12 @@ constexpr int kSphereSegments = 16;
 constexpr Scalar kNormalArrowLength = Scalar(0.25);
 /// 锚点/质心点的建议直径。
 constexpr Scalar kMarkerSize = Scalar(0.08);
+/// 锥形限位射线画多长（世界单位）。
+constexpr Scalar kConeRayLength = Scalar(0.7);
+/// 扭转限位：轴画出多长（单向）、两条限位方位画多长，以及扇形圆弧分几段。
+constexpr Scalar kTwistAxisLength = Scalar(0.35);
+constexpr Scalar kTwistRayLength = Scalar(0.8);
+constexpr int kTwistSegments = 12;
 
 void drawCircle2(DebugDrawSink2& sink, const Vec2& center, Scalar radius, DebugColor color)
 {
@@ -328,6 +334,24 @@ void Scene2::debugDraw(DebugDrawSink2& sink, DebugDrawFlags flags) const
             sink.point(pointB, kMarkerSize, kDebugAnchorColor);
         });
     }
+
+    if (hasDebugFlag(flags, DebugDrawFlags::SoftBodies))
+    {
+        m_softBodies.forEach([&sink](const SoftBody2& body) {
+            const int constraintCount = body.constraintCount();
+            for (int i = 0; i < constraintCount; ++i)
+            {
+                const SoftDistance2& distance = body.distance(i);
+                sink.line(body.particlePosition(distance.a), body.particlePosition(distance.b), kDebugSoftLinkColor);
+            }
+            const int particleCount = body.particleCount();
+            for (int i = 0; i < particleCount; ++i)
+            {
+                sink.point(body.particlePosition(i), kMarkerSize,
+                           body.isPinned(i) ? kDebugSoftPinnedColor : kDebugSoftParticleColor);
+            }
+        });
+    }
 }
 
 void Scene3::debugDraw(DebugDrawSink3& sink, DebugDrawFlags flags) const
@@ -412,6 +436,53 @@ void Scene3::debugDraw(DebugDrawSink3& sink, DebugDrawFlags flags) const
             sink.line(pointA, pointB, kDebugJointColor);
             sink.point(pointA, kMarkerSize, kDebugAnchorColor);
             sink.point(pointB, kMarkerSize, kDebugAnchorColor);
+
+            // 球形关节的锥形限制：从锚点沿锥面打一圈射线，锥体大小一眼可见
+            if (joint.type == JointType3::Spherical && joint.enableConeLimit && joint.coneHalfAngle > Scalar(0))
+            {
+                const Vec3 axis = normalized(bodyA->transform.rotation.rotate(joint.localAxisA));
+                const Vec3 reference = std::fabs(axis[1]) < Scalar(0.9) ? Vec3(Scalar(0), Scalar(1), Scalar(0))
+                                                                        : Vec3(Scalar(1), Scalar(0), Scalar(0));
+                const Vec3 u = normalized(cross(axis, reference));
+                const Vec3 v = cross(axis, u);
+                const Scalar cosine = std::cos(joint.coneHalfAngle);
+                const Scalar sine = std::sin(joint.coneHalfAngle);
+                for (int i = 0; i < kSphereSegments; ++i)
+                {
+                    const Scalar angle = Scalar(2) * kPi * Scalar(i) / Scalar(kSphereSegments);
+                    const Vec3 direction = axis * cosine + (u * std::cos(angle) + v * std::sin(angle)) * sine;
+                    sink.line(pointA, pointA + direction * kConeRayLength, kDebugJointColor);
+                }
+            }
+
+            // 球形关节的扭转限位：画出轴本身与两条限位方位，中间那块扇形就是允许的自转范围
+            if (joint.type == JointType3::Spherical && joint.enableTwistLimit)
+            {
+                const Vec3 axis = normalized(bodyA->transform.rotation.rotate(joint.localAxisA));
+                const Vec3 reference = std::fabs(axis[1]) < Scalar(0.9) ? Vec3(Scalar(0), Scalar(1), Scalar(0))
+                                                                        : Vec3(Scalar(1), Scalar(0), Scalar(0));
+                const Vec3 u = normalized(cross(axis, reference));
+                sink.line(pointA - axis * kTwistAxisLength, pointA + axis * kTwistAxisLength, kDebugJointColor);
+                const Vec3 lower = Rotation3::fromAxisAngle(axis, joint.twistLower).rotate(u);
+                const Vec3 upper = Rotation3::fromAxisAngle(axis, joint.twistUpper).rotate(u);
+                sink.line(pointA, pointA + lower * kTwistRayLength, kDebugJointColor);
+                sink.line(pointA, pointA + upper * kTwistRayLength, kDebugJointColor);
+
+                // 两条限位射线之间补一段圆弧，允许的自转范围就成了一个扇形
+                const Scalar span = joint.twistUpper - joint.twistLower;
+                if (span > Scalar(0))
+                {
+                    Vec3 previous = pointA + lower * kTwistRayLength;
+                    for (int i = 1; i <= kTwistSegments; ++i)
+                    {
+                        const Scalar angle = joint.twistLower + span * Scalar(i) / Scalar(kTwistSegments);
+                        const Vec3 current =
+                            pointA + Rotation3::fromAxisAngle(axis, angle).rotate(u) * kTwistRayLength;
+                        sink.line(previous, current, kDebugJointColor);
+                        previous = current;
+                    }
+                }
+            }
         });
     }
 }

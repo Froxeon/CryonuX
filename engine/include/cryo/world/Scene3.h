@@ -12,6 +12,8 @@
 #include "cryo/collision3/Manifold3.h"
 #include "cryo/collision3/Shape3.h"
 #include "cryo/dynamics/Joint3.h"
+#include "cryo/soft/SoftBodySet3.h"
+#include "cryo/soft/SoftShapeContact3.h"
 #include "cryo/solver/ContactSolver3.h"
 #include "cryo/solver/JointSolver3.h"
 #include "cryo/solver/SleepManager.h"
@@ -76,6 +78,28 @@ public:
 
     void wakeBody(BodyHandle handle);
     void wakeAll();
+
+    // ---------------- 软体（XPBD）----------------
+
+    /// 建软体：内部按值保存，返回的句柄可长期持有。软体每个物理子步自己推进，
+    /// 顺序在位置修正之后、整岛休眠之前（和 2D 一致）。
+    SoftBodyHandle addSoftBody(SoftBody3 body) { return m_softBodies.create(std::move(body)); }
+
+    bool destroySoftBody(SoftBodyHandle handle) { return m_softBodies.destroy(handle); }
+    SoftBody3* getSoftBody(SoftBodyHandle handle) { return m_softBodies.get(handle); }
+    const SoftBody3* getSoftBody(SoftBodyHandle handle) const { return m_softBodies.get(handle); }
+    int softBodyCount() const { return static_cast<int>(m_softBodies.liveCount()); }
+    SoftBodySet3& softBodies() { return m_softBodies; }
+    const SoftBodySet3& softBodies() const { return m_softBodies; }
+
+    /// 所有软体里最长杆的伸长比（负数取 0）。每子步扫一遍所有杆，只给观测/测试用。
+    Scalar softBodyMaxStretch() const;
+
+    /// 上一子步解出的粒子↔刚体接触数（各软体求和）。
+    int softContactCount() const { return m_softCoupling.contactCount(); }
+
+    /// 上一子步交给刚体的法向冲量总和（N·s）：软体撑起刚体的直接证据。
+    Scalar softRigidImpulse() const { return m_softCoupling.normalImpulse(); }
 
     void step(Scalar realTimeStep);
     void subStep(Scalar h);
@@ -343,6 +367,9 @@ private:
     std::vector<Aabb3> m_aabbScratch;
     std::vector<unsigned char> m_aabbDirty;
     ContactSolver3 m_solver;
+    SoftBodySet3 m_softBodies;
+    /// 软体↔刚体耦合：形状来源是构造时注入的宽相查询（见 Scene3.cpp）
+    SoftRigidCoupling3 m_softCoupling{m_world};
     JointSet3 m_jointSet;
     JointSolver3 m_jointSolver;
     std::set<std::uint64_t> m_jointFilterPairs;

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdint>
+
 #include "cryo/math/Mat.h"
 #include "cryo/math/Vec.h"
 
@@ -17,6 +19,8 @@ struct ConvexHull3
 {
     static constexpr int kMaxVertices = 24;
     static constexpr int kMaxFaces = 32;
+    /// 棱上限：V + F − 2，顶点 24 / 面 32 时最坏 54 条，留到 64。
+    static constexpr int kMaxEdges = 64;
 
     int vertexCount{0};
     Vec3 vertices[kMaxVertices]{};
@@ -24,6 +28,12 @@ struct ConvexHull3
     int faceCount{0};
     Vec3 faceNormals[kMaxFaces]{};   ///< 外法线，单位长度
     Scalar faceOffsets[kMaxFaces]{}; ///< 平面上任意顶点满足 dot(normal, v) == offset
+
+    /// 棱表（顶点下标对），构建时按"两个点同时落在恰好两个面上"求出来。
+    /// 有了它，碰撞那边做棱-棱分离轴不必每次现推拓扑。
+    int edgeCount{0};
+    std::uint8_t edgeA[kMaxEdges]{};
+    std::uint8_t edgeB[kMaxEdges]{};
 
     Scalar volume{0};       ///< 体积（密度 1 时即质量）
     Mat3 unitInertia{};     ///< 关于质心、密度 1 的惯量张量

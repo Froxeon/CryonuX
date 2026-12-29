@@ -297,6 +297,40 @@ bool ConvexHull3::build(const Vec3* points, int pointCount)
         std::min(std::min(localMax[0] - localMin[0], localMax[1] - localMin[1]), localMax[2] - localMin[2]) *
         Scalar(0.5);
 
+    // 棱表：一对顶点同时落在恰好两个支撑平面上就是一条棱。顶点最多 24 个，
+    // 这一层穷举加起来也就几百次点积，构建期一次算完，运行期不用再碰拓扑。
+    edgeCount = 0;
+    const Scalar edgeTolerance = tolerance;
+    for (int i = 0; i < count && edgeCount < kMaxEdges; ++i)
+    {
+        for (int j = i + 1; j < count && edgeCount < kMaxEdges; ++j)
+        {
+            int sharedFaces = 0;
+            for (int face = 0; face < planeCount; ++face)
+            {
+                if (std::fabs(dot(normals[face], vertices[i]) - offsets[face]) > edgeTolerance)
+                {
+                    continue;
+                }
+                if (std::fabs(dot(normals[face], vertices[j]) - offsets[face]) > edgeTolerance)
+                {
+                    continue;
+                }
+                ++sharedFaces;
+                if (sharedFaces > 2)
+                {
+                    break;
+                }
+            }
+            if (sharedFaces == 2)
+            {
+                edgeA[edgeCount] = static_cast<std::uint8_t>(i);
+                edgeB[edgeCount] = static_cast<std::uint8_t>(j);
+                ++edgeCount;
+            }
+        }
+    }
+
     return isValid();
 }
 

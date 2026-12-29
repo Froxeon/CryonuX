@@ -30,7 +30,7 @@ constexpr int kWindowHeight = 720;
 constexpr Scalar kPixelsPerMeter = Scalar(62);
 constexpr int kOriginScreenX = kWindowWidth / 2;
 constexpr int kGroundMargin = 120;
-constexpr int kDemoCount = 10;
+constexpr int kDemoCount = 12;
 
 int toScreenX(Scalar x)
 {
@@ -44,7 +44,7 @@ int toScreenY(Scalar y)
 
 const char* kDemoNames[kDemoCount] = {"box stack (sleeping)", "pyramid", "friction ramp", "restitution balls",
                                       "joint chain", "CCD bullet", "pulley", "gear train", "rack and pinion",
-                                      "breakable ropes"};
+                                      "breakable ropes", "soft body (XPBD)", "soft cushion (2-way)"};
 
 struct Item
 {
@@ -138,8 +138,14 @@ public:
         case 9:
             buildRackPinion();
             break;
-        default:
+        case 10:
             buildBreakableRopes();
+            break;
+        case 11:
+            buildSoftBody();
+            break;
+        default:
+            buildSoftCushion();
             break;
         }
     }
@@ -519,6 +525,55 @@ private:
         addBall(Vec2(Scalar(0), Scalar(5)), Scalar(0.45), Scalar(0.4), Scalar(0.1), RGB(225, 95, 120));
     }
 
+    void buildSoftBody()
+    {
+        addGround(Scalar(8));
+
+        // 顶行钉死的胶块：下沿会被自重拉长一点，剪杆让它不塌成平行四边形
+        cryo::SoftBody2 jelly = cryo::SoftBody2::makeLattice(Vec2(Scalar(-1.05), Scalar(3.4)),
+                                                             Vec2(Scalar(2.1), Scalar(1.7)), 6, 5, Scalar(2.5),
+                                                             Scalar(0), /*pinTopRow=*/true);
+        m_scene->addSoftBody(jelly);
+
+        // 一根只有柔度的绳子：挂着自重在空气里荡，越荡越停
+        cryo::SoftBody2 rope = cryo::SoftBody2::makeRope(Vec2(Scalar(2.2), Scalar(5.0)),
+                                                        Vec2(Scalar(4.0), Scalar(4.2)), 16, Scalar(0.9),
+                                                        Scalar(3e-4));
+        m_scene->addSoftBody(rope);
+
+        // 底下挂一条只钉两个上角的软带：中间被自重压出弧，两侧收窄
+        const int cols = 7;
+        const int rows = 5;
+        cryo::SoftBody2 curtain = cryo::SoftBody2::makeLattice(Vec2(Scalar(-3.6), Scalar(4.2)),
+                                                               Vec2(Scalar(2.2), Scalar(1.0)), cols, rows,
+                                                               Scalar(0.9), Scalar(5e-3));
+        curtain.pin((rows - 1) * cols);                     // 左上角
+        curtain.pin((rows - 1) * cols + (cols - 1));        // 右上角
+        m_scene->addSoftBody(curtain);
+    }
+
+    /// 双向耦合：软垫躺在地上，两只箱子先后砸下来——垫子把刚体顶住，刚体把垫子压出坑。
+    void buildSoftCushion()
+    {
+        addGround(Scalar(8));
+
+        // 22×9 的软垫（compliance = 1e-4 m/N）：格距 16 cm，粒子半径 8 cm，
+        // 比箱子（0.8 m 见方）细得多——网格太粗时箱子会从格子缝里漏进去，
+        // 而半径逼近格距时单点推出又会把连杆拉出几十个百分点。
+        cryo::SoftBody2 cushion = cryo::SoftBody2::makeLattice(Vec2(Scalar(-1.7), Scalar(0.10)),
+                                                               Vec2(Scalar(3.4), Scalar(0.8)), 22, 9, Scalar(8),
+                                                               Scalar(1e-4));
+        m_scene->addSoftBody(cushion);
+
+        // 正中的重箱：砸在垫子上被顶住，垫子被压出凹坑
+        addBox(Vec2(Scalar(-0.75), Scalar(2.2)), Scalar(0), Scalar(0.4), Scalar(0.4), Scalar(0.6), Scalar(0.5),
+               RGB(200, 160, 80));
+
+        // 偏右再放一只轻箱：两侧受压不同，能看出软体在重新分配载荷
+        addBox(Vec2(Scalar(1.15), Scalar(1.7)), Scalar(0), Scalar(0.3), Scalar(0.3), Scalar(0.25), Scalar(0.5),
+               RGB(225, 95, 120));
+    }
+
     void drawShape(HDC dc, const Item& item, const cryo::Body2& body) const;
     void drawContacts(HDC dc) const;
     void drawDebugOverlay(HDC dc) const;
@@ -679,7 +734,8 @@ void Lab::drawJoints(HDC dc) const
 
 void Lab::drawDebugOverlay(HDC dc) const
 {
-    cryo::DebugDrawFlags flags = cryo::DebugDrawFlags::None;
+    // 软体没有别的画法，永远跟着调试层走；其余标志按开关加
+    cryo::DebugDrawFlags flags = cryo::DebugDrawFlags::SoftBodies;
     if (gShowAabb)
     {
         flags = flags | cryo::DebugDrawFlags::Aabbs;
@@ -691,10 +747,6 @@ void Lab::drawDebugOverlay(HDC dc) const
     if (gShowCenters)
     {
         flags = flags | cryo::DebugDrawFlags::CentersOfMass;
-    }
-    if (flags == cryo::DebugDrawFlags::None)
-    {
-        return;
     }
 
     LabDebugSink sink(dc);
@@ -757,7 +809,17 @@ void Lab::draw(HDC dc)
     SetTextColor(dc, RGB(150, 160, 176));
     TextOutA(dc, 16, 54, buffer, static_cast<int>(std::strlen(buffer)));
 
-    const char* hint = "1-9,0: switch demo   Space: pause   S: single step   B/O/M: aabb, contacts, com   R: reset   Esc: quit";
+    if (m_scene->softBodyCount() > 0)
+    {
+        std::snprintf(buffer, sizeof(buffer), "soft bodies %d   soft contacts %d   worst link stretch %.2f %%",
+                      m_scene->softBodyCount(), m_scene->softContactCount(),
+                      static_cast<double>(m_scene->softBodyMaxStretch() * Scalar(100)));
+        SetTextColor(dc, RGB(126, 214, 168));
+        TextOutA(dc, 16, 74, buffer, static_cast<int>(std::strlen(buffer)));
+    }
+
+    const char* hint =
+        "1-0: switch demo   , .: prev/next   Space: pause   S: single step   B/O/M: aabb, contacts, com   R: reset   Esc: quit";
     SetTextColor(dc, RGB(110, 118, 132));
     TextOutA(dc, 16, kWindowHeight - 28, hint, static_cast<int>(std::strlen(hint)));
 }
@@ -788,6 +850,16 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                 gForceRedraw = true;
                 return 0;
             }
+        }
+        if (gLab != nullptr && (wParam == VK_OEM_COMMA || wParam == VK_OEM_PERIOD))
+        {
+            const int count = kDemoCount;
+            const int step = wParam == VK_OEM_PERIOD ? 1 : -1;
+            // 首尾相接，11/12 号这种按数字键够不到的演示也能翻到
+            const int next = ((gLab->demoIndex() - 1 + step + count) % count) + 1;
+            gLab->load(next);
+            gForceRedraw = true;
+            return 0;
         }
         if (gLab != nullptr && wParam == 'R')
         {
@@ -858,6 +930,12 @@ int runHeadless(int steps)
         std::printf("  contacts %d   max penetration %.2f mm   kinetic energy %.6f J\n",
                     scene.contactPointCount(), static_cast<double>(scene.solver().stats().maxPenetration * Scalar(1000)),
                     static_cast<double>(scene.kineticEnergy()));
+        if (scene.softBodyCount() > 0)
+        {
+            std::printf("  soft bodies %d   soft contacts %d   worst link stretch %.2f %%\n", scene.softBodyCount(),
+                        scene.softContactCount(),
+                        static_cast<double>(scene.softBodyMaxStretch() * Scalar(100)));
+        }
     }
     return 0;
 }

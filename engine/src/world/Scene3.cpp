@@ -70,6 +70,23 @@ Scene3::Scene3()
         }
         return (bodyA->categoryBits & bodyB->maskBits) != 0 && (bodyB->categoryBits & bodyA->maskBits) != 0;
     };
+
+    // 软体耦合的形状来源：宽相树按 AABB 出候选，再拷出形状。
+    // 按体句柄升序排一遍，让每块软体看到固定的候选顺序（确定性）。
+    m_softCoupling.setShapeCollector([this](const Aabb3& box, std::vector<SoftCandidateShape3>& out) {
+        std::vector<BodyHandle> hits = overlapAabb(box);
+        std::sort(hits.begin(), hits.end(), [](BodyHandle lhs, BodyHandle rhs) {
+            return lhs.index != rhs.index ? lhs.index < rhs.index : lhs.generation < rhs.generation;
+        });
+        for (const BodyHandle handle : hits)
+        {
+            const Shape3* shape = getShape(handle);
+            if (shape != nullptr)
+            {
+                out.push_back(SoftCandidateShape3{handle, *shape});
+            }
+        }
+    });
 }
 
 BodyHandle Scene3::createBody(const BodyDef3& def)
@@ -842,6 +859,17 @@ void Scene3::innerStep(Scalar h)
     forEachTickBody([&](Body3& body) { updateWorldInertia(body); }, kIntegrateParallelThreshold);
     m_profiler.end(ProfileStage::SolvePosition, mark);
 
+    // 7.5 软体：粒子让开自己的穿透份，反作用冲量写回刚体。
+    //     放在位置修正之后才看得见"这一步的位姿"，放在休眠之前才不会把刚睡的刚体顶醒又漏记。
+    mark = m_profiler.begin();
+    if (m_softBodies.liveCount() != 0)
+    {
+        // 逐块各记一份统计，多块软体同场时读数才不是"最后一块"
+        m_softCoupling.beginStep();
+        m_softBodies.forEach([&](SoftBody3& body) { body.step(h, m_world.gravity, &m_softCoupling); });
+    }
+    m_profiler.end(ProfileStage::SoftBodies, mark);
+
     // 8. 整岛休眠
     mark = m_profiler.begin();
     if (enableSleeping)
@@ -1106,6 +1134,19 @@ int Scene3::contactPointCount() const
         count += manifold.pointCount;
     }
     return count;
+}
+
+Scalar Scene3::softBodyMaxStretch() const
+{
+    Scalar worst = Scalar(0);
+    m_softBodies.forEach([&](const SoftBody3& body) {
+        const Scalar stretch = body.maxStretch();
+        if (stretch > worst)
+        {
+            worst = stretch;
+        }
+    });
+    return worst;
 }
 
 // ---------------------------------------------------------------- 大世界

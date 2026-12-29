@@ -23,6 +23,7 @@ enum class ProfileStage : std::uint8_t
     Sleep,               ///< 整岛休眠
     Events,              ///< 接触事件差分 + 流形缓存
     Streaming,           ///< 大世界维护：原点重定 / 流式窗口 / 活动集重建
+    SoftBodies,          ///< XPBD 软体：内部子步推进
     Count
 };
 
@@ -153,6 +154,8 @@ inline const char* profileStageName(ProfileStage stage)
             return "events";
         case ProfileStage::Streaming:
             return "streaming";
+        case ProfileStage::SoftBodies:
+            return "soft_bodies";
         case ProfileStage::Count:
             break;
     }

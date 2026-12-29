@@ -50,10 +50,24 @@ struct JointDef3
     Scalar lowerLimit{0};
     Scalar upperLimit{0};
 
+    /// 限位软化：0 表示硬限位（撞上就停）；大于 0 时按这个频率（Hz）与阻尼比做成软限位。
+    /// 对 Revolute / Prismatic 的限位、Spherical 的锥形限制与扭转限位一视同仁。
+    Scalar limitFrequency{0};
+    Scalar limitDamping{Scalar(1)};
+
     /// Revolute / Prismatic 的马达：目标相对速度（rad/s 或 m/s）与最大力（N·m 或 N）。
     bool enableMotor{false};
     Scalar motorSpeed{0};
     Scalar motorForce{0};
+
+    /// 球形关节的锥形限制：B 侧轴偏离 A 侧轴的夹角上限（rad）。只对 Spherical 生效。
+    bool enableConeLimit{false};
+    Scalar coneHalfAngle{0};
+
+    /// 球形关节的扭转限位：绕 A 侧轴的自转角区间（rad，含端点）。只对 Spherical 生效。
+    bool enableTwistLimit{false};
+    Scalar twistLower{0};
+    Scalar twistUpper{0};
 
     /// Pulley 的两个固定端（世界坐标）与两侧绳长比；Gear 只用 ratio（传动比，啮合齿轮取负数）。
     Vec3 groundAnchorA{};
@@ -108,6 +122,44 @@ struct JointDef3
         enableMotor = true;
         motorSpeed = speed;
         motorForce = maxForce;
+        return *this;
+    }
+
+    /// 把已设的限位（含球形关节的锥形限制与扭转限位）做成软限位：
+    /// frequencyHz 越小越软，dampingRatio 取 1 是临界阻尼，传 0 退回硬限位。
+    JointDef3& setLimitSoftness(Scalar frequencyHz, Scalar dampingRatio = Scalar(1))
+    {
+        limitFrequency = frequencyHz;
+        limitDamping = dampingRatio;
+        return *this;
+    }
+
+    /// 设置球形关节的锥形限制：B 侧轴（轴写在 B 的局部系）偏离 A 侧轴（写在 A 的局部系）
+    /// 不超过 halfAngle 弧度。零向量按 +Y 处理；只对 Spherical 生效，扭转不受限。
+    JointDef3& setConeLimit(const Vec3& axisA, const Vec3& axisB, Scalar halfAngle)
+    {
+        localAxisA = axisA;
+        localAxisB = axisB;
+        enableConeLimit = true;
+        coneHalfAngle = halfAngle;
+        return *this;
+    }
+
+    /// 两侧轴都取 +Y 的简写：适合"竖直挂下来的一节"，B 摆开的角度被限制住。
+    JointDef3& setConeLimit(Scalar halfAngle)
+    {
+        return setConeLimit(Vec3(Scalar(0), Scalar(1), Scalar(0)), Vec3(Scalar(0), Scalar(1), Scalar(0)),
+                            halfAngle);
+    }
+
+    /// 设置球形关节的扭转限位：绕 A 侧轴的相对自转（rad）被限制在 [lower, upper] 内，含端点。
+    /// 轴沿用 setConeLimit / setAxis 指定的那根（A 的局部系，默认 +Y）；只对 Spherical 生效。
+    /// 自转角取在 (-π, π] 上，所以区间要落在这个范围内，跨过 ±π 的限位没有意义。
+    JointDef3& setTwistLimit(Scalar lower, Scalar upper)
+    {
+        enableTwistLimit = true;
+        twistLower = lower;
+        twistUpper = upper;
         return *this;
     }
 
@@ -182,11 +234,23 @@ struct Joint3
     bool enableLimit{false};
     Scalar lowerLimit{0};
     Scalar upperLimit{0};
+    /// 限位软化参数（见 JointDef3::setLimitSoftness）：0 表示硬限位。
+    Scalar limitFrequency{0};
+    Scalar limitDamping{Scalar(1)};
     bool enableMotor{false};
     Scalar motorSpeed{0};
     Scalar motorForce{0};
     /// Revolute / Prismatic 的零位：创建时刻绕轴的相对转角（rad）或沿轴的相对位移（m）。
     Scalar referenceAngle{0};
+
+    /// 球形关节的锥形限制：夹角上限与开关（见 JointDef3::setConeLimit）。
+    bool enableConeLimit{false};
+    Scalar coneHalfAngle{0};
+
+    /// 球形关节的扭转限位：绕 A 侧轴的自转角区间（见 JointDef3::setTwistLimit）。
+    bool enableTwistLimit{false};
+    Scalar twistLower{0};
+    Scalar twistUpper{0};
 
     /// Pulley 的两个固定端（世界坐标）与绳长比；length 存创建时刻的加权总绳长。
     /// RackPinion 用 groundAnchorA 存齿条的零位（创建时刻 A 的位置）、ratio 存齿轮半径（m/rad）。

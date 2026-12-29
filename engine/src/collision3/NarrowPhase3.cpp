@@ -350,6 +350,9 @@ struct Polyhedron
     int vertexCount{0};
     Vec3 normals[ConvexHull3::kMaxFaces + 6]{};
     int normalCount{0};
+    std::uint8_t edgeA[ConvexHull3::kMaxEdges]{};
+    std::uint8_t edgeB[ConvexHull3::kMaxEdges]{};
+    int edgeCount{0};
     Vec3 center{};
 };
 
@@ -357,6 +360,7 @@ bool collectPolyhedron(const Shape3& shape, const Transform3& transform, Polyhed
 {
     polyhedron.vertexCount = 0;
     polyhedron.normalCount = 0;
+    polyhedron.edgeCount = 0;
     polyhedron.center = transform.position;
 
     if (shape.type == ShapeType3::Hull)
@@ -371,6 +375,13 @@ bool collectPolyhedron(const Shape3& shape, const Transform3& transform, Polyhed
             polyhedron.normals[i] = transform.rotation.rotate(shape.hull.faceNormals[i]);
         }
         polyhedron.normalCount = shape.hull.faceCount;
+        // 棱表在构建期就算好了，且顶点顺序与这里完全一致，直接借用下标
+        for (int i = 0; i < shape.hull.edgeCount; ++i)
+        {
+            polyhedron.edgeA[i] = shape.hull.edgeA[i];
+            polyhedron.edgeB[i] = shape.hull.edgeB[i];
+        }
+        polyhedron.edgeCount = shape.hull.edgeCount;
         return true;
     }
 
@@ -396,17 +407,71 @@ bool collectPolyhedron(const Shape3& shape, const Transform3& transform, Polyhed
             polyhedron.normals[polyhedron.normalCount++] = world;
             polyhedron.normals[polyhedron.normalCount++] = -world;
         }
+        // 盒的 12 条棱：下标编码是 4·bx + 2·by + bz，逐个位翻一次就得到所有棱
+        int edge = 0;
+        for (int vertex = 0; vertex < 8; ++vertex)
+        {
+            for (int axis = 0; axis < 3; ++axis)
+            {
+                if (((vertex >> axis) & 1) != 0)
+                {
+                    continue;
+                }
+                polyhedron.edgeA[edge] = static_cast<std::uint8_t>(vertex);
+                polyhedron.edgeB[edge] = static_cast<std::uint8_t>(vertex | (1 << axis));
+                ++edge;
+            }
+        }
+        polyhedron.edgeCount = edge;
         return true;
     }
 
     return false;
 }
 
-/// 两个多面体的面法线 SAT：取重叠最浅的那根面法线当接触方向。
+/// SAT 的结果。`edgeContact` 为真表示最浅的分离轴来自两条棱的叉积，接触退化成一点。
+struct PolyhedronAxis
+{
+    Vec3 normal{};
+    Scalar overlap{0};
+    bool edgeContact{false};
+    Vec3 pointA{};
+    Vec3 pointB{};
+};
+
+/// 沿 axis 投影一对多面体，返回重叠量；完全分开时把 overlap 写成负值并返回 false。
+bool axisOverlapOf(const Polyhedron& polyA, const Polyhedron& polyB, const Vec3& axis, Scalar margin,
+                   Scalar& overlap)
+{
+    Scalar minA = dot(polyA.vertices[0], axis);
+    Scalar maxA = minA;
+    for (int v = 1; v < polyA.vertexCount; ++v)
+    {
+        const Scalar projection = dot(polyA.vertices[v], axis);
+        minA = std::min(minA, projection);
+        maxA = std::max(maxA, projection);
+    }
+    Scalar minB = dot(polyB.vertices[0], axis);
+    Scalar maxB = minB;
+    for (int v = 1; v < polyB.vertexCount; ++v)
+    {
+        const Scalar projection = dot(polyB.vertices[v], axis);
+        minB = std::min(minB, projection);
+        maxB = std::max(maxB, projection);
+    }
+
+    overlap = std::min(maxA, maxB) - std::max(minA, minB);
+    return overlap >= -margin;
+}
+
+/// 两个多面体的分离轴：先试两侧的面法线，再补棱-棱叉积轴。
 /// 不去碰 EPA——EPA 对"大静态盒 vs 小凸包"这种尺度差会给出错方向和错深度，
-/// 而凸包的支撑平面本来就是现成的，直接投影比修 EPA 稳。
+/// 而凸包的支撑平面与棱表本来就是现成的，直接投影比修 EPA 稳。
+///
+/// 棱-棱这一轮只挑"贴着对方那一侧"的棱（中点投影落在最外层 5% 带宽内，最多各 8 条），
+/// 于是 54 条棱的凸包也不会退化成 54×54 的穷举。
 bool polyhedronContactAxis(const Shape3& a, const Transform3& ta, const Shape3& b, const Transform3& tb,
-                           Scalar margin, Vec3& normal, Scalar& overlap)
+                           Scalar margin, PolyhedronAxis& result)
 {
     Polyhedron polyA;
     Polyhedron polyB;
@@ -414,11 +479,6 @@ bool polyhedronContactAxis(const Shape3& a, const Transform3& ta, const Shape3& 
     {
         return false;
     }
-
-    Scalar minA = Scalar(0);
-    Scalar maxA = Scalar(0);
-    Scalar minB = Scalar(0);
-    Scalar maxB = Scalar(0);
 
     Scalar bestOverlap = Scalar(1e30);
     Vec3 bestAxis = Vec3(Scalar(0), Scalar(1), Scalar(0));
@@ -428,38 +488,159 @@ bool polyhedronContactAxis(const Shape3& a, const Transform3& ta, const Shape3& 
         const Polyhedron& source = side == 0 ? polyA : polyB;
         for (int i = 0; i < source.normalCount; ++i)
         {
-            const Vec3& axis = source.normals[i];
-            minA = maxA = dot(polyA.vertices[0], axis);
-            for (int v = 1; v < polyA.vertexCount; ++v)
-            {
-                const Scalar projection = dot(polyA.vertices[v], axis);
-                minA = std::min(minA, projection);
-                maxA = std::max(maxA, projection);
-            }
-            minB = maxB = dot(polyB.vertices[0], axis);
-            for (int v = 1; v < polyB.vertexCount; ++v)
-            {
-                const Scalar projection = dot(polyB.vertices[v], axis);
-                minB = std::min(minB, projection);
-                maxB = std::max(maxB, projection);
-            }
-
-            const Scalar axisOverlap = std::min(maxA, maxB) - std::max(minA, minB);
-            if (axisOverlap < -margin)
+            Scalar axisOverlap = Scalar(0);
+            if (!axisOverlapOf(polyA, polyB, source.normals[i], margin, axisOverlap))
             {
                 return false; // 找到分离轴
             }
             if (axisOverlap < bestOverlap)
             {
                 bestOverlap = axisOverlap;
-                bestAxis = axis;
+                bestAxis = source.normals[i];
             }
         }
     }
 
     const Vec3 centerDelta = polyB.center - polyA.center;
-    normal = dot(bestAxis, centerDelta) >= Scalar(0) ? bestAxis : -bestAxis;
-    overlap = bestOverlap;
+    const Vec3 faceNormal = dot(bestAxis, centerDelta) >= Scalar(0) ? bestAxis : -bestAxis;
+    const Scalar faceOverlap = bestOverlap;
+
+    // ---- 棱-棱分离轴 ----
+    constexpr int kMaxEdgeCandidates = 8;
+
+    int candidateA[kMaxEdgeCandidates];
+    int candidateB[kMaxEdgeCandidates];
+    int countA = 0;
+    int countB = 0;
+    PolyhedronAxis edgeResult;
+
+    const Scalar toOther = length(centerDelta);
+    if (toOther > kEpsilon && polyA.edgeCount > 0 && polyB.edgeCount > 0)
+    {
+        const Vec3 direction = centerDelta * (Scalar(1) / toOther);
+
+        // 每侧只留"最朝向对方"的若干条棱（按棱中点在朝向轴上的投影排序取前 N）。
+        // 用排名而不是阈值：小凸包沿对角方向只有一条棱落在最外层时也不会被筛成空。
+        const auto gatherCandidates = [&](const Polyhedron& polyhedron, int* output) {
+            Scalar projections[kMaxEdgeCandidates];
+            int count = 0;
+            for (int e = 0; e < polyhedron.edgeCount; ++e)
+            {
+                const Vec3 midpoint = (polyhedron.vertices[polyhedron.edgeA[e]] + polyhedron.vertices[polyhedron.edgeB[e]]) *
+                                      Scalar(0.5);
+                const Scalar projection = dot(midpoint, direction);
+                if (count < kMaxEdgeCandidates)
+                {
+                    output[count] = e;
+                    projections[count] = projection;
+                    ++count;
+                    for (int i = count - 1; i > 0 && projections[i] > projections[i - 1]; --i)
+                    {
+                        std::swap(projections[i], projections[i - 1]);
+                        std::swap(output[i], output[i - 1]);
+                    }
+                }
+                else if (projection > projections[count - 1])
+                {
+                    output[count - 1] = e;
+                    projections[count - 1] = projection;
+                    for (int i = count - 1; i > 0 && projections[i] > projections[i - 1]; --i)
+                    {
+                        std::swap(projections[i], projections[i - 1]);
+                        std::swap(output[i], output[i - 1]);
+                    }
+                }
+            }
+            return count;
+        };
+
+        countA = gatherCandidates(polyA, candidateA);
+        countB = gatherCandidates(polyB, candidateB);
+
+        Scalar bestEdgeOverlap = Scalar(1e30);
+        int bestEdgeA = -1;
+        int bestEdgeB = -1;
+        for (int i = 0; i < countA; ++i)
+        {
+            const int edgeA = candidateA[i];
+            const Vec3 dirA = polyA.vertices[polyA.edgeB[edgeA]] - polyA.vertices[polyA.edgeA[edgeA]];
+            for (int j = 0; j < countB; ++j)
+            {
+                const int edgeB = candidateB[j];
+                const Vec3 dirB = polyB.vertices[polyB.edgeB[edgeB]] - polyB.vertices[polyB.edgeA[edgeB]];
+                const Vec3 rawAxis = cross(dirA, dirB);
+                const Scalar axisLength = length(rawAxis);
+                if (axisLength <= Scalar(1e-4))
+                {
+                    continue; // 两条棱近似平行，叉积轴退化
+                }
+
+                Scalar axisOverlap = Scalar(0);
+                if (!axisOverlapOf(polyA, polyB, rawAxis * (Scalar(1) / axisLength), margin, axisOverlap))
+                {
+                    return false; // 棱-棱轴也能分开，直接判不碰
+                }
+                if (axisOverlap < bestEdgeOverlap)
+                {
+                    bestEdgeOverlap = axisOverlap;
+                    bestEdgeA = edgeA;
+                    bestEdgeB = edgeB;
+                }
+            }
+        }
+
+        if (bestEdgeA >= 0)
+        {
+            // 别让面接触在"深度差不多"时被棱轴顶掉：棱轴要明显更浅才算数，
+            // 否则盒子平放堆叠的法线会逐帧在面与棱之间跳。
+            Scalar boundA = Scalar(0);
+            Scalar boundB = Scalar(0);
+            for (int v = 0; v < polyA.vertexCount; ++v)
+            {
+                boundA = std::max(boundA, length(polyA.vertices[v] - polyA.center));
+            }
+            for (int v = 0; v < polyB.vertexCount; ++v)
+            {
+                boundB = std::max(boundB, length(polyB.vertices[v] - polyB.center));
+            }
+            const Scalar bias = std::max(Scalar(1e-3), std::min(boundA, boundB) * Scalar(0.01));
+            if (bestEdgeOverlap + bias < faceOverlap)
+            {
+                edgeResult.edgeContact = true;
+                edgeResult.overlap = bestEdgeOverlap;
+
+                const int edgeA = bestEdgeA;
+                const int edgeB = bestEdgeB;
+                const Vec3 startA = polyA.vertices[polyA.edgeA[edgeA]];
+                const Vec3 endA = polyA.vertices[polyA.edgeB[edgeA]];
+                const Vec3 startB = polyB.vertices[polyB.edgeA[edgeB]];
+                const Vec3 endB = polyB.vertices[polyB.edgeB[edgeB]];
+
+                Scalar s = Scalar(0);
+                Scalar t = Scalar(0);
+                detail3::closestSegmentSegment(startA, endA, startB, endB, s, t);
+                const Vec3 closestA = startA + (endA - startA) * s;
+                const Vec3 closestB = startB + (endB - startB) * t;
+
+                Vec3 axis = cross(endA - startA, endB - startB);
+                axis = axis * (Scalar(1) / length(axis));
+
+                // 朝向用两侧最近点的连线定：棱-棱时它比形心连线更贴近真实接触方向
+                const Vec3 gap = closestB - closestA;
+                const bool flip = (length(gap) > kEpsilon) ? dot(axis, gap) < Scalar(0) : dot(axis, centerDelta) < Scalar(0);
+                edgeResult.normal = flip ? -axis : axis;
+                edgeResult.pointA = closestA;
+                edgeResult.pointB = closestB;
+
+                result = edgeResult;
+                return true;
+            }
+        }
+    }
+
+    result.normal = faceNormal;
+    result.overlap = faceOverlap;
+    result.edgeContact = false;
     return true;
 }
 
@@ -576,27 +757,40 @@ Manifold3 collide3(const Shape3& a, const Transform3& ta, const Shape3& b, const
     // 而 EPA 在大静态盒和小凸包的尺度差下会给出反向法线。
     if (a.type == ShapeType3::Hull || b.type == ShapeType3::Hull)
     {
-        Vec3 axis = Vec3(Scalar(0), Scalar(1), Scalar(0));
-        Scalar overlap = Scalar(0);
-        if (!polyhedronContactAxis(a, ta, b, tb, margin, axis, overlap))
+        PolyhedronAxis axis;
+        if (!polyhedronContactAxis(a, ta, b, tb, margin, axis))
         {
             return Manifold3{};
         }
-        if (polyhedronFaceManifold(a, ta, b, tb, axis, margin, manifold))
+
+        // 棱-棱：最浅的轴来自两条棱的叉积，接触本来就只有一个点，
+        // 硬套面裁剪会裁出零个点（于是掉到下面的支撑点回退，法线还是错的）
+        if (axis.edgeContact)
+        {
+            manifold.normal = axis.normal;
+            manifold.pointCount = 1;
+            manifold.points[0].localAnchorA = ta.inverseTransformPoint(axis.pointA);
+            manifold.points[0].localAnchorB = tb.inverseTransformPoint(axis.pointB);
+            manifold.points[0].separation = dot(axis.pointB - axis.pointA, axis.normal);
+            manifold.points[0].feature = 0;
+            return manifold;
+        }
+
+        if (polyhedronFaceManifold(a, ta, b, tb, axis.normal, margin, manifold))
         {
             return manifold;
         }
 
-        // 棱-棱这类退化接触：单一支撑点，法线用 SAT 给的方向（不依赖 EPA）
-        const Vec3 pointA = a.support(ta.inverseTransformVector(axis));
-        const Vec3 pointB = b.support(tb.inverseTransformVector(-axis));
+        // 面法线给得出方向、却裁不出面：退化成单支撑点
+        const Vec3 pointA = a.support(ta.inverseTransformVector(axis.normal));
+        const Vec3 pointB = b.support(tb.inverseTransformVector(-axis.normal));
         const Vec3 worldA = ta.transformPoint(pointA);
         const Vec3 worldB = tb.transformPoint(pointB);
-        manifold.normal = axis;
+        manifold.normal = axis.normal;
         manifold.pointCount = 1;
         manifold.points[0].localAnchorA = pointA;
         manifold.points[0].localAnchorB = pointB;
-        manifold.points[0].separation = dot(worldB - worldA, axis);
+        manifold.points[0].separation = dot(worldB - worldA, axis.normal);
         manifold.points[0].feature = 0;
         return manifold;
     }

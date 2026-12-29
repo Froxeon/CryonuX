@@ -85,6 +85,9 @@ private:
         bool bounded{false};
         /// 目标相对速度（马达用），等值行与限位行为 0。
         Scalar bias{0};
+        /// 软限位系数：有效质量乘 massScale、累积冲量乘 impulseScale（硬约束是 1 / 0）。
+        Scalar massScale{1};
+        Scalar impulseScale{0};
         /// 是否参与跨帧预热。
         bool warmStart{false};
     };

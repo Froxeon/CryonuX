@@ -35,6 +35,21 @@ public:
     /// 按槽位取回带代际的句柄：查询层按槽位遍历刚体后要还原成句柄返回给上层。
     BodyHandle handleBySlot(std::uint32_t slot) const;
 
+    /// 枚举 AABB 与 box 重叠的形状，回调签名 fn(BodyHandle, const Shape&)，顺序按槽位升序。
+    /// 给软体接触这类"以任意包围盒问形状"的消费者用：线性扫描，形状数量级不大时无感。
+    template <typename Fn>
+    void forEachShapeInAabb(const Aabb2& box, Fn&& fn) const
+    {
+        for (const Entry& entry : m_entries)
+        {
+            if (!entry.alive || !entry.aabb.overlaps(box))
+            {
+                continue;
+            }
+            fn(entry.handle, entry.shape);
+        }
+    }
+
     /// 同步变换 → 更新 AABB 与宽相 → 窄相 → 合并接触缓存。
     /// 每个固定子步调用一次。刚体已被销毁的形状会自动摘除。
     void update(const CollisionConfig& config = CollisionConfig{});

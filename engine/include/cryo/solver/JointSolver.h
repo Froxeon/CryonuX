@@ -68,6 +68,9 @@ private:
         Scalar lower{0};
         Scalar upper{0};
         Scalar bias{0}; ///< 目标速度（马达）或恢复速度；等式约束为 0
+        /// 软限位系数：有效质量乘 massScale、累积冲量乘 impulseScale（硬约束是 1 / 0）。
+        Scalar massScale{1};
+        Scalar impulseScale{0};
         bool warmStart{true};
     };
 

@@ -390,9 +390,12 @@ void Lab::draw(HDC dc) const
     const cryo::ContactCache::Stats& stats = m_collision.contactCache().stats();
 
     std::snprintf(buffer, sizeof(buffer),
-                  "shapes %d   proxies %d   broad pairs %d   narrow tests %d   manifolds %d   contacts %d",
-                  shapeCount(), m_collision.broadPhase().proxyCount(), m_collision.broadPhasePairCount(),
-                  m_collision.narrowPhaseTestCount(), manifoldCount(), contactCount());
+                  "shapes %d   proxies %d   sweep %s (%d probes)   broad pairs %d   narrow tests %d   manifolds %d   "
+                  "contacts %d",
+                  shapeCount(), m_collision.broadPhase().proxyCount(),
+                  m_collision.broadPhase().sweepAxis() == 0 ? "x" : "y", m_collision.broadPhase().probeCount(),
+                  m_collision.broadPhasePairCount(), m_collision.narrowPhaseTestCount(), manifoldCount(),
+                  contactCount());
     SetTextColor(dc, RGB(180, 190, 206));
     TextOutA(dc, 16, 34, buffer, static_cast<int>(std::strlen(buffer)));
 
@@ -474,6 +477,9 @@ int runHeadless(int steps)
 
     std::printf("headless: demo %d (%s), %d steps\n", lab.demoIndex(), lab.demoName(), steps);
     std::printf("  shapes        : %d\n", lab.shapeCount());
+    std::printf("  sweep axis    : %s (%d probes)\n",
+                lab.collision().broadPhase().sweepAxis() == 0 ? "x" : "y",
+                lab.collision().broadPhase().probeCount());
     std::printf("  broad pairs   : %d\n", lab.collision().broadPhasePairCount());
     std::printf("  narrow tests  : %d\n", lab.collision().narrowPhaseTestCount());
     std::printf("  manifolds     : %d\n", lab.manifoldCount());

@@ -75,6 +75,8 @@ add_library(cryo_engine STATIC
     engine/src/solver/JointSolver.cpp
     engine/src/solver/JointSolver3.cpp
     engine/src/solver/SleepManager.cpp
+    engine/src/soft/SoftShapeContact2.cpp
+    engine/src/soft/SoftShapeContact3.cpp
     engine/src/world/Scene2.cpp
     engine/src/world/Scene3.cpp
     engine/src/world/DebugDraw.cpp)

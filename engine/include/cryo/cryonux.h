@@ -56,6 +56,9 @@
 #include "cryo/solver/JointSolver3.h"
 #include "cryo/solver/SleepManager.h"
 #include "cryo/solver/Solver.h"
+#include "cryo/soft/SoftBody2.h"
+#include "cryo/soft/SoftBodySet2.h"
+#include "cryo/soft/SoftShapeContact2.h"
 
 // world（场景入口、事件、统计）
 #include "cryo/world/ContactEvent.h"

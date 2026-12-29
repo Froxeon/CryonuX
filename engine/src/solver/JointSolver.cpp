@@ -4,6 +4,8 @@
 #include <cmath>
 #include <limits>
 
+#include "cryo/solver/SoftLimit.h"
+
 namespace cryo
 {
 
@@ -25,6 +27,56 @@ Scalar clampValue(Scalar value, Scalar lower, Scalar upper)
 Scalar unwrapPhase(Scalar phase, Scalar wrapped)
 {
     return phase + wrapAngle(wrapped - phase);
+}
+
+/// 限位行的建法：单边区间的方向、软限位的目标速度都算在这里。
+struct LimitRowPlan
+{
+    bool active{false};
+    Scalar lower{0};
+    Scalar upper{0};
+    /// 软限位的目标速度（rad/s 或 m/s），与越界量成正比；硬限位恒为 0。
+    Scalar target{0};
+};
+
+/// 硬限位沿用"贴着限位就激活"的判定（差 slop 以内都算贴上）；
+/// 软限位只在真越界时激活，越界多少就给定多少恢复速度，剩下的交给刚度与阻尼去消化。
+LimitRowPlan planLimitRow(const Joint2& joint, Scalar measure, Scalar slop, Scalar step)
+{
+    LimitRowPlan plan;
+    if (joint.limitFrequency > Scalar(0))
+    {
+        const SoftLimit soft = makeSoftLimit(joint.limitFrequency, joint.limitDamping, step);
+        if (measure < joint.lowerLimit)
+        {
+            plan.active = true;
+            plan.lower = Scalar(0);
+            plan.upper = kBig;
+            plan.target = soft.biasRate * (joint.lowerLimit - measure);
+        }
+        else if (measure > joint.upperLimit)
+        {
+            plan.active = true;
+            plan.lower = -kBig;
+            plan.upper = Scalar(0);
+            plan.target = -soft.biasRate * (measure - joint.upperLimit);
+        }
+        return plan;
+    }
+
+    if (measure < joint.lowerLimit + slop)
+    {
+        plan.active = true;
+        plan.lower = Scalar(0);
+        plan.upper = kBig;
+    }
+    else if (measure > joint.upperLimit - slop)
+    {
+        plan.active = true;
+        plan.lower = -kBig;
+        plan.upper = Scalar(0);
+    }
+    return plan;
 }
 
 } // namespace
@@ -179,6 +231,16 @@ void JointSolver::buildRows(Constraint& constraint, Scalar h)
         row.warmStart = warmStart;
     };
 
+    auto applySoftness = [&](Row& row, const Joint2& target) {
+        if (target.limitFrequency <= Scalar(0))
+        {
+            return;
+        }
+        const SoftLimit soft = makeSoftLimit(target.limitFrequency, target.limitDamping, h);
+        row.massScale = soft.massScale;
+        row.impulseScale = soft.impulseScale;
+    };
+
     switch (joint.type)
     {
     case JointType::Distance:
@@ -208,28 +270,15 @@ void JointSolver::buildRows(Constraint& constraint, Scalar h)
         {
             const Scalar angle = wrapAngle(constraint.bodyB->transform.rotation.angle -
                                            constraint.bodyA->transform.rotation.angle - joint.referenceAngle);
-            Scalar lower = Scalar(0);
-            Scalar upper = Scalar(0);
-            bool active = true;
-            if (angle < joint.lowerLimit + kLimitAngularSlop)
+            const LimitRowPlan plan = planLimitRow(joint, angle, kLimitAngularSlop, h);
+            angularRow(3, plan.target, plan.lower, plan.upper, false, Scalar(0));
+            if (!plan.active)
             {
-                lower = Scalar(0);
-                upper = kBig;
-            }
-            else if (angle > joint.upperLimit - kLimitAngularSlop)
-            {
-                lower = -kBig;
-                upper = Scalar(0);
+                constraint.rows[3].mass = Scalar(0);
             }
             else
             {
-                active = false;
-            }
-
-            angularRow(3, Scalar(0), lower, upper, false, Scalar(0));
-            if (!active)
-            {
-                constraint.rows[3].mass = Scalar(0);
+                applySoftness(constraint.rows[3], joint);
             }
             constraint.rowCount = 4;
         }
@@ -250,28 +299,15 @@ void JointSolver::buildRows(Constraint& constraint, Scalar h)
         if (joint.enableLimit)
         {
             const Scalar translation = dot(constraint.axis, constraint.anchorOffset);
-            Scalar lower = Scalar(0);
-            Scalar upper = Scalar(0);
-            bool active = true;
-            if (translation < joint.lowerLimit + kLimitLinearSlop)
+            const LimitRowPlan plan = planLimitRow(joint, translation, kLimitLinearSlop, h);
+            axisRow(2, constraint.axis, plan.target, plan.lower, plan.upper, false);
+            if (!plan.active)
             {
-                lower = Scalar(0);
-                upper = kBig;
-            }
-            else if (translation > joint.upperLimit - kLimitLinearSlop)
-            {
-                lower = -kBig;
-                upper = Scalar(0);
+                constraint.rows[2].mass = Scalar(0);
             }
             else
             {
-                active = false;
-            }
-
-            axisRow(2, constraint.axis, Scalar(0), lower, upper, false);
-            if (!active)
-            {
-                constraint.rows[2].mass = Scalar(0);
+                applySoftness(constraint.rows[2], joint);
             }
             constraint.rowCount = 3;
         }
@@ -399,6 +435,11 @@ void JointSolver::solveVelocitiesOnce()
 
             const Scalar velocity = rowVelocity(constraint, row);
             Scalar lambda = row.mass * (row.bias - velocity);
+            if (row.impulseScale != Scalar(0) || row.massScale != Scalar(1))
+            {
+                // 软限位：力受刚度限制，累积冲量还带一点衰减，撞上去会陷进去再弹回来
+                lambda = row.massScale * row.mass * (row.bias - velocity) - row.impulseScale * row.impulse;
+            }
             const Scalar newImpulse = clampValue(row.impulse + lambda, row.lower, row.upper);
             lambda = newImpulse - row.impulse;
             row.impulse = newImpulse;
@@ -624,7 +665,7 @@ void JointSolver::solvePositionsOnce(const JointConfig& config)
 
             if (joint.type == JointType::Revolute)
             {
-                if (!joint.enableLimit)
+                if (!joint.enableLimit || joint.limitFrequency > Scalar(0))
                 {
                     break;
                 }
@@ -717,8 +758,8 @@ void JointSolver::solvePositionsOnce(const JointConfig& config)
                 }
             }
 
-            // 3) 行程限位
-            if (!joint.enableLimit)
+            // 3) 行程限位（软限位不走位置修正，回推全交给速度层的弹簧-阻尼）
+            if (!joint.enableLimit || joint.limitFrequency > Scalar(0))
             {
                 break;
             }

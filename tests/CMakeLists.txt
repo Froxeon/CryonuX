@@ -14,9 +14,11 @@ add_executable(cryo_tests
     collision/ShapeTests.cpp
     collision/NarrowPhaseTests.cpp
     collision/BroadPhaseTests.cpp
+    collision/BroadPhaseAxisTests.cpp
     collision/ContactCacheTests.cpp
     collision3/BroadPhase3Tests.cpp
     collision3/ConvexCollideTests.cpp
+    collision3/Hull3EdgeContactTests.cpp
     collision3/Hull3Tests.cpp
     collision3/NarrowPhase3Tests.cpp
     collision3/Shape3Tests.cpp
@@ -28,11 +30,15 @@ add_executable(cryo_tests
     joints3/Joint3RackPinionTests.cpp
     joints3/Joint3ReactionTests.cpp
     joints3/Joint3BreakTests.cpp
+    joints3/Joint3ConeLimitTests.cpp
+    joints3/Joint3TwistLimitTests.cpp
+    joints3/Joint3SoftLimitTests.cpp
     joints2/Joint2PulleyTests.cpp
     joints2/Joint2GearTests.cpp
     joints2/Joint2RackPinionTests.cpp
     joints2/Joint2ReactionTests.cpp
     joints2/Joint2BreakTests.cpp
+    joints2/Joint2SoftLimitTests.cpp
     debug/DebugDrawTests.cpp
     world3/Scene3Tests.cpp
     query/Query2Tests.cpp
@@ -49,7 +55,10 @@ add_executable(cryo_tests
     api/UmbrellaTests.cpp
     solver/SolverTests.cpp
     solver/JointTests.cpp
-    solver/CcdTests.cpp)
+    solver/CcdTests.cpp
+    soft/SoftBodyTests.cpp
+    soft/SoftShapeContactTests.cpp
+    soft/SoftShapeContact3Tests.cpp)
 
 target_include_directories(cryo_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(cryo_tests PRIVATE cryo::engine)

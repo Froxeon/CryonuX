@@ -1191,6 +1191,143 @@ bool groundHit(const View& view, float screenX, float screenY, Vec3& hit)
     return true;
 }
 
+/// 球形关节的锥形限制：两根一样长的摆臂并排挂在静态支点上，左边限位 25°、右边不限。
+/// 同样一脚踢出去，左边摆到 25° 就折不动了，右边会一路甩到 60° 以上。
+void spawnConeLimit()
+{
+    const Scalar topY = Scalar(2.4);
+    const Scalar halfHeight = Scalar(0.55);
+    const Scalar radius = Scalar(0.07);
+    const Shape3 armShape = Shape3::makeCapsule(radius, halfHeight);
+
+    const auto addArm = [&](Scalar baseX, bool limited) {
+        BodyDef3 anchorDef;
+        anchorDef.setType(BodyType::Static).setPosition(Vec3(baseX, topY, Scalar(0)));
+        const BodyHandle anchor = gScene.createBody(anchorDef);
+        gScene.setShape(anchor, Shape3::makeSphere(Scalar(0.1)));
+        gBodies.push_back(anchor);
+
+        BodyDef3 armDef;
+        armDef.setType(BodyType::Dynamic)
+            .setPosition(Vec3(baseX, topY - halfHeight, Scalar(0)))
+            .setMassData(computeMass(armShape, Scalar(300)))
+            .setMaterial(Scalar(0.5), Scalar(0));
+        const BodyHandle arm = gScene.createBody(armDef);
+        gScene.setShape(arm, armShape);
+        gBodies.push_back(arm);
+
+        JointDef3 joint;
+        joint.type = JointType3::Spherical;
+        joint.setBodies(anchor, arm).setAnchors(Vec3::zero(), Vec3(Scalar(0), halfHeight, Scalar(0)));
+        if (limited)
+        {
+            joint.setConeLimit(Vec3(Scalar(0), Scalar(-1), Scalar(0)), Vec3(Scalar(0), Scalar(-1), Scalar(0)), Scalar(0.4363));
+        }
+        gScene.addJoint(joint);
+
+        // 末端一记横踢：能量一样，只是一个被锥体挡住、一个自由甩开
+        Body3* body = gScene.getBody(arm);
+        if (body != nullptr)
+        {
+            const Vec3 tip = body->transform.transformPoint(Vec3(Scalar(0), -halfHeight, Scalar(0)));
+            applyImpulseAtPoint(*body, Vec3(Scalar(8), Scalar(0), Scalar(0)), tip);
+            body->awake = true;
+            body->sleepTime = Scalar(0);
+        }
+    };
+
+    addArm(Scalar(-0.9), true);
+    addArm(Scalar(0.9), false);
+}
+
+/// 球形关节的扭转限位：一片水平桨叶挂在静态支点上，绕竖轴自转被卡在 ±30°。
+/// 给一记绕 +Y 的角冲量，右半边桨叶转到 30° 就被顶住，黄色轴与两条限位方位就是允许范围。
+void spawnTwistLimit()
+{
+    const Scalar topY = Scalar(2.6);
+    const Shape3 bladeShape = Shape3::makeBox(Vec3(Scalar(0.12), Scalar(0.06), Scalar(0.7)));
+
+    BodyDef3 anchorDef;
+    anchorDef.setType(BodyType::Static).setPosition(Vec3(Scalar(0), topY + Scalar(0.35), Scalar(0)));
+    const BodyHandle anchor = gScene.createBody(anchorDef);
+    gScene.setShape(anchor, Shape3::makeSphere(Scalar(0.1)));
+    gBodies.push_back(anchor);
+
+    BodyDef3 bladeDef;
+    bladeDef.setType(BodyType::Dynamic)
+        .setPosition(Vec3(Scalar(0), topY, Scalar(0)))
+        .setMassData(computeMass(bladeShape, Scalar(400)))
+        .setMaterial(Scalar(0.4), Scalar(0));
+    const BodyHandle blade = gScene.createBody(bladeDef);
+    gScene.setShape(blade, bladeShape);
+    gBodies.push_back(blade);
+
+    JointDef3 joint;
+    joint.type = JointType3::Spherical;
+    joint.setBodies(anchor, blade).setAnchors(Vec3(Scalar(0), Scalar(-0.35), Scalar(0)), Vec3::zero());
+    joint.setAxis(Vec3(Scalar(0), Scalar(1), Scalar(0)));
+    joint.setTwistLimit(Scalar(-0.5236), Scalar(0.5236));
+    gScene.addJoint(joint);
+
+    // 绕竖轴的角冲量：桨叶转起来，撞到 30° 那颗"隐形的挡块"就停
+    Body3* body = gScene.getBody(blade);
+    if (body != nullptr)
+    {
+        applyAngularImpulse(*body, Angular3(Vec3(Scalar(0), Scalar(1.2), Scalar(0))));
+        body->awake = true;
+        body->sleepTime = Scalar(0);
+    }
+}
+
+/// 软限位对照：两副锥形限位完全一样（25°），左边是硬限位、右边给了 3 Hz 的弹簧-阻尼。
+/// 同样一脚横踢：左边贴住 25° 就折不动，右边会先陷进去一点、再弹回来慢慢收敛。
+void spawnSoftLimit()
+{
+    const Scalar topY = Scalar(2.4);
+    const Scalar halfHeight = Scalar(0.55);
+    const Scalar radius = Scalar(0.07);
+    const Shape3 armShape = Shape3::makeCapsule(radius, halfHeight);
+
+    const auto addArm = [&](Scalar baseX, bool soft) {
+        BodyDef3 anchorDef;
+        anchorDef.setType(BodyType::Static).setPosition(Vec3(baseX, topY, Scalar(0)));
+        const BodyHandle anchor = gScene.createBody(anchorDef);
+        gScene.setShape(anchor, Shape3::makeSphere(Scalar(0.1)));
+        gBodies.push_back(anchor);
+
+        BodyDef3 armDef;
+        armDef.setType(BodyType::Dynamic)
+            .setPosition(Vec3(baseX, topY - halfHeight, Scalar(0)))
+            .setMassData(computeMass(armShape, Scalar(300)))
+            .setMaterial(Scalar(0.5), Scalar(0));
+        const BodyHandle arm = gScene.createBody(armDef);
+        gScene.setShape(arm, armShape);
+        gBodies.push_back(arm);
+
+        JointDef3 joint;
+        joint.type = JointType3::Spherical;
+        joint.setBodies(anchor, arm).setAnchors(Vec3::zero(), Vec3(Scalar(0), halfHeight, Scalar(0)));
+        joint.setConeLimit(Vec3(Scalar(0), Scalar(-1), Scalar(0)), Vec3(Scalar(0), Scalar(-1), Scalar(0)), Scalar(0.4363));
+        if (soft)
+        {
+            joint.setLimitSoftness(Scalar(3), Scalar(1));
+        }
+        gScene.addJoint(joint);
+
+        Body3* body = gScene.getBody(arm);
+        if (body != nullptr)
+        {
+            const Vec3 tip = body->transform.transformPoint(Vec3(Scalar(0), -halfHeight, Scalar(0)));
+            applyImpulseAtPoint(*body, Vec3(Scalar(8), Scalar(0), Scalar(0)), tip);
+            body->awake = true;
+            body->sleepTime = Scalar(0);
+        }
+    };
+
+    addArm(Scalar(-0.9), false);
+    addArm(Scalar(0.9), true);
+}
+
 void renderScene()
 {
     const View view = buildView();
@@ -1279,7 +1416,7 @@ void drawHud()
         line("LMB drag orbit   MMB drag pan   wheel zoom   RMB click spawn at cursor");
         line("1 box   2 sphere   3 capsule   4 hull   [ ] size   Space drop   E explode");
         line("T ragdoll   V vehicle   U pulley   K gears   L rack   C clear   R reset   P pause   N step   G gravity");
-        line("J breakable   B aabbs   O contacts   M centers of mass   F11 fullscreen   H help");
+        line("J breakable   X soft limit   Y cone limit   Z twist limit   B aabbs   O contacts   M centers of mass   F11 fullscreen   H help");
     }
 
     // 准星：让"右键在这个位置生成"有落点感
@@ -1433,6 +1570,15 @@ void handleKeyDown(int key)
         break;
     case 'J':
         spawnBreakable();
+        break;
+    case 'Y':
+        spawnConeLimit();
+        break;
+    case 'X':
+        spawnSoftLimit();
+        break;
+    case 'Z':
+        spawnTwistLimit();
         break;
     case 'H':
         gShowHelp = !gShowHelp;
@@ -1645,6 +1791,18 @@ int renderShot(const char* path, double seconds, const char* cameraSpec, const c
         else if (std::strcmp(demo, "break") == 0)
         {
             spawnBreakable();
+        }
+        else if (std::strcmp(demo, "cone") == 0)
+        {
+            spawnConeLimit();
+        }
+        else if (std::strcmp(demo, "twist") == 0)
+        {
+            spawnTwistLimit();
+        }
+        else if (std::strcmp(demo, "soft") == 0)
+        {
+            spawnSoftLimit();
         }
     }
 

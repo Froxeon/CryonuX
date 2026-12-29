@@ -21,7 +21,9 @@ enum class DebugDrawFlags : std::uint32_t
     Contacts = 1u << 3,
     /// 关节：两侧锚点连线 + 锚点；滑轮还画两段固定端的绳
     Joints = 1u << 4,
-    All = Shapes | Aabbs | CentersOfMass | Contacts | Joints,
+    /// 软体：距离约束画成连线，粒子画成点（钉死的点用另一种颜色）
+    SoftBodies = 1u << 5,
+    All = Shapes | Aabbs | CentersOfMass | Contacts | Joints | SoftBodies,
 };
 
 constexpr DebugDrawFlags operator|(DebugDrawFlags a, DebugDrawFlags b)
@@ -55,6 +57,9 @@ inline constexpr DebugColor kDebugContactColor{255, 96, 96, 255};
 inline constexpr DebugColor kDebugNormalColor{255, 176, 64, 255};
 inline constexpr DebugColor kDebugJointColor{216, 180, 106, 255};
 inline constexpr DebugColor kDebugAnchorColor{150, 200, 255, 255};
+inline constexpr DebugColor kDebugSoftLinkColor{126, 214, 168, 255};
+inline constexpr DebugColor kDebugSoftParticleColor{196, 236, 216, 255};
+inline constexpr DebugColor kDebugSoftPinnedColor{255, 214, 96, 255};
 
 /// 2D 调试绘制的接收端：引擎只吐线段与点，怎么画由使用方决定。
 class DebugDrawSink2

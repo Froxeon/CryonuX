@@ -12,6 +12,8 @@
 #include "cryo/solver/ContactSolver.h"
 #include "cryo/solver/JointSolver.h"
 #include "cryo/solver/SleepManager.h"
+#include "cryo/soft/SoftBodySet2.h"
+#include "cryo/soft/SoftShapeContact2.h"
 #include "cryo/world/ContactEvent.h"
 #include "cryo/world/SceneStats.h"
 
@@ -181,6 +183,29 @@ public:
             body->sleepTime = Scalar(0);
         }
     }
+
+    // ---------------- 软体（XPBD）----------------
+
+    /// 加入一份软体。耦合是双向的：软体吃世界重力，也会被刚体挡住；
+    /// 反过来软体压在刚体上同样给得出冲量（§SoftRigidCoupling2）。
+    /// 软体在刚体的位置修正之后推进，所以同一子步里它看到的是刚体已经站好的姿态。
+    SoftBodyHandle addSoftBody(SoftBody2 body) { return m_softBodies.create(std::move(body)); }
+
+    bool destroySoftBody(SoftBodyHandle handle) { return m_softBodies.destroy(handle); }
+    SoftBody2* getSoftBody(SoftBodyHandle handle) { return m_softBodies.get(handle); }
+    const SoftBody2* getSoftBody(SoftBodyHandle handle) const { return m_softBodies.get(handle); }
+    int softBodyCount() const { return static_cast<int>(m_softBodies.liveCount()); }
+    SoftBodySet2& softBodies() { return m_softBodies; }
+    const SoftBodySet2& softBodies() const { return m_softBodies; }
+
+    /// 全体软体里最大的相对拉伸：最不守规矩的那条杆，判稳定/判发散就看它。
+    Scalar softBodyMaxStretch() const;
+
+    /// 上一子步软体与刚体解析出的接触数。
+    int softContactCount() const { return m_softCoupling.contactCount(); }
+
+    /// 上一子步软体交给刚体的法向冲量（N·s）：软体撑起刚体的直接证据。
+    Scalar softRigidImpulse() const { return m_softCoupling.normalImpulse(); }
 
     World2& world() { return m_world; }
     const World2& world() const { return m_world; }
@@ -355,6 +380,9 @@ private:
     JointSet2 m_jointSet;
     JointSolver m_jointSolver;
     SleepManager m_sleep;
+    SoftBodySet2 m_softBodies;
+    /// 软体与刚体的接触求解器：只持有 m_world / m_collision 的引用，所以必须声明在它们之后。
+    SoftRigidCoupling2 m_softCoupling{m_world, m_collision};
     std::set<std::uint64_t> m_jointFilterPairs;
     /// 上一子步的流形（按配对键排序）：预热之外，事件差分也靠它。
     std::vector<std::pair<std::uint64_t, Manifold>> m_previousManifolds;

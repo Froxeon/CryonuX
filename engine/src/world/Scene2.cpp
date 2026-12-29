@@ -113,6 +113,19 @@ void Scene2::innerStep(Scalar h)
     m_solver.reportIterationCounts(velocityIterations, positionIterations);
     m_profiler.end(ProfileStage::SolvePosition, mark);
 
+    // 7.5 软体：刚体位姿已经站好，XPBD 在自己的子步里推进；
+    // 每个子步都回调接触求解器，粒子被刚体形状挡住，刚体同时拿到反作用冲量
+    mark = m_profiler.begin();
+    if (m_softBodies.liveCount() > 0)
+    {
+        const Vec2 gravity = m_world.gravity;
+        // 每子步清一次统计：逐块软体各记一份，读数才是"这一子步全场解出多少接触"，
+        // 而不是"最后一块软体最后一次内部子步"的数字
+        m_softCoupling.beginStep();
+        m_softBodies.forEach([&](SoftBody2& body) { body.step(h, gravity, &m_softCoupling); });
+    }
+    m_profiler.end(ProfileStage::SoftBodies, mark);
+
     // 8. 整岛休眠（接触与关节都算岛内连线）
     mark = m_profiler.begin();
     if (enableSleeping)
@@ -507,6 +520,19 @@ std::vector<BodyHandle> Scene2::overlapShape(const Shape& shape, const Transform
         }
     });
     return bodies;
+}
+
+Scalar Scene2::softBodyMaxStretch() const
+{
+    Scalar worst = Scalar(0);
+    m_softBodies.forEach([&](const SoftBody2& body) {
+        const Scalar stretch = body.maxStretch();
+        if (stretch > worst)
+        {
+            worst = stretch;
+        }
+    });
+    return worst;
 }
 
 } // namespace cryo

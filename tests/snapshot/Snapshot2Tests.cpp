@@ -62,6 +62,34 @@ std::vector<Scalar> stateSignature(const Scene2& scene)
     return values;
 }
 
+/// 刚体 + 软体的全量签名：软体的粒子位置/速度也进去，因为它们是"状态"而不是派生量。
+std::vector<Scalar> fullSignature(const Scene2& scene)
+{
+    std::vector<Scalar> values = stateSignature(scene);
+    scene.softBodies().forEach([&values](const SoftBody2& soft) {
+        values.push_back(soft.contactRadius);
+        values.push_back(soft.friction);
+        values.push_back(soft.contactMaxVelocity);
+        values.push_back(static_cast<Scalar>(soft.config.subSteps));
+        values.push_back(soft.config.damping);
+        for (int i = 0; i < soft.particleCount(); ++i)
+        {
+            const SoftParticle2& particle = soft.particle(i);
+            values.push_back(particle.position.data[0]);
+            values.push_back(particle.position.data[1]);
+            values.push_back(particle.velocity.data[0]);
+            values.push_back(particle.velocity.data[1]);
+            values.push_back(particle.inverseMass);
+        }
+        for (int i = 0; i < soft.constraintCount(); ++i)
+        {
+            values.push_back(soft.distance(i).restLength);
+            values.push_back(soft.distance(i).compliance);
+        }
+    });
+    return values;
+}
+
 void requireBitIdentical(const std::vector<Scalar>& lhs, const std::vector<Scalar>& rhs)
 {
     CRYO_REQUIRE(lhs.size() == rhs.size());
@@ -107,6 +135,56 @@ CRYO_TEST(World2Snapshot, RoundTripRestoresSimulation)
         restored.subStep(kStep);
     }
     requireBitIdentical(stateSignature(source), stateSignature(restored));
+}
+
+CRYO_TEST(World2Snapshot, RestoresSoftBodies)
+{
+    Scene2 source;
+    source.enableSleeping = false;
+    makeGround(source);
+
+    // 软垫 + 一根垂着的绳：一个和落箱有接触，一个只有自重，两种状态都得活下来
+    source.addSoftBody(SoftBody2::makeLattice(Vec2(Scalar(-1.4), Scalar(0.06)), Vec2(Scalar(2.8), Scalar(0.8)), 11, 6,
+                                              Scalar(6), Scalar(1e-3)));
+    source.addSoftBody(
+        SoftBody2::makeRope(Vec2(Scalar(2.0), Scalar(3.0)), Vec2(Scalar(2.0), Scalar(1.4)), 6, Scalar(1), Scalar(0)));
+    // 3 kg 的轻箱：密度算出来的箱子有上百公斤，会把 6 kg 的垫子直接压散
+    MassData2 lightMass;
+    lightMass.mass = Scalar(3);
+    lightMass.localInertia = Inertia2::fromValue(Scalar(3) * (Scalar(0.36) + Scalar(0.36)) / Scalar(12));
+    BodyDef2 boxDef;
+    boxDef.setType(BodyType::Dynamic)
+        .setPosition(Vec2(Scalar(0), Scalar(1.8)))
+        .setMassData(lightMass)
+        .setMaterial(Scalar(0.6), Scalar(0));
+    const BodyHandle box = source.createBody(boxDef);
+    source.setShape(box, Shape::makeBox(Scalar(0.3), Scalar(0.3)));
+
+    // 跑到箱子已经压在软垫上、绳子也垂开了，存档装的是"运动中"的状态
+    for (int i = 0; i < 240; ++i)
+    {
+        source.subStep(kStep);
+    }
+    CRYO_REQUIRE(source.softContactCount() > 0);
+
+    std::vector<std::uint8_t> bytes;
+    source.saveSnapshot(bytes);
+    CRYO_REQUIRE(!bytes.empty());
+
+    Scene2 restored;
+    restored.enableSleeping = false;
+    CRYO_REQUIRE(restored.loadSnapshot(bytes.data(), bytes.size()));
+    CRYO_CHECK(restored.softBodyCount() == source.softBodyCount());
+
+    // 接触半径、摩擦、柔度、粒子位置与速度都要逐位相同：差一个末位，后面的接触就会分叉
+    requireBitIdentical(fullSignature(source), fullSignature(restored));
+
+    for (int i = 0; i < 180; ++i)
+    {
+        source.subStep(kStep);
+        restored.subStep(kStep);
+    }
+    requireBitIdentical(fullSignature(source), fullSignature(restored));
 }
 
 CRYO_TEST(World2Snapshot, RejectsBadInput)

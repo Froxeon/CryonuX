@@ -30,6 +30,8 @@ JointHandle JointSet2::create(const JointDef2& def)
     slot.joint.enableLimit = def.enableLimit;
     slot.joint.lowerLimit = def.lowerLimit;
     slot.joint.upperLimit = def.upperLimit;
+    slot.joint.limitFrequency = def.limitFrequency;
+    slot.joint.limitDamping = def.limitDamping;
     slot.joint.enableMotor = def.enableMotor;
     slot.joint.motorSpeed = def.motorSpeed;
     slot.joint.motorForce = def.motorForce;
