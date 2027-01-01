@@ -861,12 +861,37 @@ void Scene3::innerStep(Scalar h)
 
     // 7.5 软体：粒子让开自己的穿透份，反作用冲量写回刚体。
     //     放在位置修正之后才看得见"这一步的位姿"，放在休眠之前才不会把刚睡的刚体顶醒又漏记。
+    //     交错推进：一个全场子步里每块软体先按自己的 subSteps 走一步，走完再解一次块间粒子碰撞。
     mark = m_profiler.begin();
     if (m_softBodies.liveCount() != 0)
     {
-        // 逐块各记一份统计，多块软体同场时读数才不是"最后一块"
-        m_softCoupling.beginStep();
-        m_softBodies.forEach([&](SoftBody3& body) { body.step(h, m_world.gravity, &m_softCoupling); });
+        const Vec3 gravity = m_world.gravity;
+        int totalSubSteps = 1;
+        m_softBodies.forEach([&](const SoftBody3& body) {
+            totalSubSteps = std::max(totalSubSteps, body.config.subSteps > 0 ? body.config.subSteps : 1);
+        });
+        const Scalar hSub = h / Scalar(totalSubSteps);
+        for (int tick = 0; tick < totalSubSteps; ++tick)
+        {
+            // 逐块各记一份统计，多块软体同场时读数才不是"最后一块"
+            m_softCoupling.beginStep();
+            m_softBodies.forEach([&](SoftBody3& body) {
+                const int own = body.config.subSteps > 0 ? body.config.subSteps : 1;
+                if (own == totalSubSteps)
+                {
+                    body.subStep(hSub, gravity, &m_softCoupling);
+                    return;
+                }
+                // 子步数比全场少的软体只在分到的那几个 tick 上走，子步长度仍是 h / own
+                const long long before = static_cast<long long>(tick) * own / totalSubSteps;
+                const long long after = static_cast<long long>(tick + 1) * own / totalSubSteps;
+                if (before != after)
+                {
+                    body.subStep(h / Scalar(own), gravity, &m_softCoupling);
+                }
+            });
+            m_softSoftCoupling.resolve(m_softBodies, hSub);
+        }
     }
     m_profiler.end(ProfileStage::SoftBodies, mark);
 
@@ -1147,6 +1172,13 @@ Scalar Scene3::softBodyMaxStretch() const
         }
     });
     return worst;
+}
+
+int Scene3::softSelfContactCount() const
+{
+    int count = 0;
+    m_softBodies.forEach([&count](const SoftBody3& body) { count += body.selfCollisionCount(); });
+    return count;
 }
 
 // ---------------------------------------------------------------- 大世界

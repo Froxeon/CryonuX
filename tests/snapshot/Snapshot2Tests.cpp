@@ -70,6 +70,8 @@ std::vector<Scalar> fullSignature(const Scene2& scene)
         values.push_back(soft.contactRadius);
         values.push_back(soft.friction);
         values.push_back(soft.contactMaxVelocity);
+        values.push_back(soft.selfThickness);
+        values.push_back(static_cast<Scalar>(soft.selfCollisionRings));
         values.push_back(static_cast<Scalar>(soft.config.subSteps));
         values.push_back(soft.config.damping);
         for (int i = 0; i < soft.particleCount(); ++i)
@@ -144,8 +146,12 @@ CRYO_TEST(World2Snapshot, RestoresSoftBodies)
     makeGround(source);
 
     // 软垫 + 一根垂着的绳：一个和落箱有接触，一个只有自重，两种状态都得活下来
-    source.addSoftBody(SoftBody2::makeLattice(Vec2(Scalar(-1.4), Scalar(0.06)), Vec2(Scalar(2.8), Scalar(0.8)), 11, 6,
-                                              Scalar(6), Scalar(1e-3)));
+    SoftBody2 cushion = SoftBody2::makeLattice(Vec2(Scalar(-1.4), Scalar(0.06)), Vec2(Scalar(2.8), Scalar(0.8)), 11, 6,
+                                               Scalar(6), Scalar(1e-3));
+    // 自碰撞参数也入档：给个非默认值，签名比对才真的证明它被写进去又读回来
+    cushion.selfThickness = Scalar(0.04);
+    cushion.selfCollisionRings = 1;
+    source.addSoftBody(cushion);
     source.addSoftBody(
         SoftBody2::makeRope(Vec2(Scalar(2.0), Scalar(3.0)), Vec2(Scalar(2.0), Scalar(1.4)), 6, Scalar(1), Scalar(0)));
     // 3 kg 的轻箱：密度算出来的箱子有上百公斤，会把 6 kg 的垫子直接压散

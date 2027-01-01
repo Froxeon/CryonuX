@@ -58,7 +58,9 @@ add_executable(cryo_tests
     solver/CcdTests.cpp
     soft/SoftBodyTests.cpp
     soft/SoftShapeContactTests.cpp
-    soft/SoftShapeContact3Tests.cpp)
+    soft/SoftShapeContact3Tests.cpp
+    soft/SoftSelfCollisionTests.cpp
+    soft/SoftSoftCollisionTests.cpp)
 
 target_include_directories(cryo_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(cryo_tests PRIVATE cryo::engine)

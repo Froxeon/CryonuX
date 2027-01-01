@@ -361,7 +361,20 @@ scene2.softBodyMaxStretch();   // 全场最不守规矩的那条
 - **可观测量**：`maxStretch()`、`kineticEnergy()`、`centerOfMass()`；场景级 `softBodyCount()` / `softBodyMaxStretch()` / `softContactCount()` / `softRigidImpulse()`（后两者按"本子步各块软体各记一次再求和"，多块软体同场时不会只报最后一块）；性能计数器里有 `soft_bodies` 阶段。
 - **进快照**：粒子状态、杆的静止长度与柔度、接触参数全部入档，存档读回后接着跑与不存档逐位一致（见「快照」一节）。
 - **3D 是同一套语义**：`SoftRigidCoupling3` 与 2D 版逐条对齐（位置只推粒子、相对法向速度双向清零、冲量式摩擦、反作用即时写回、`contactMaxVelocity` 限幅），差异只有两处——等效逆质量要过世界惯量张量（`n·(I⁻¹(r×n)×r)`），摩擦切向取相对切向速度的方向（3D 没有唯一的一条切线），且分开（法向冲量不为正）时不给摩擦支撑冲量。3D 没有 `CollisionWorld` 这一层，所以形状来源是场景在构造后注入的宽相查询（`setShapeCollector`），软体层不反过来依赖 `Scene3`。
-- **调试绘制**用 `DebugDrawFlags::SoftBodies`；`cryo_solver_lab` Demo 11（`--demo 11`）里一块钉顶行的胶块、一条只钉两角的软带、一根垂着的绳子同时在跑，Demo 12（`--demo 12`）是双向耦合：一块 22×9 的软垫躺在地上，0.6 kg 重箱和 0.25 kg 轻箱先后砸下来，垫子被压出坑、两只箱子被顶住，HUD 里 `soft contacts` 一直非零；无头汇总（`--headless N`）在场景含软体时多打一行 `soft bodies N   soft contacts N   worst link stretch x.xx %`。演示之间用 `1`–`0` 直选，`,` / `.` 前后翻。
+- **同一块软体可以自碰撞**。`selfThickness`（默认 0，关着不建网格、零开销）定厚度：两层粒子中心距小于两倍它就算重叠；`selfCollisionRings`（默认 2）把约束图上距离不远的粒子对留给弹簧，布面折回来时相邻点本来就近在咫尺，自碰撞去推它们只会跟约束互相对抗、抖成蜂窝。每子步在距离投影之后扫一次均匀网格（3^N 邻格 + 逆质量份额对称推开，单子步推开量封顶 `contactMaxVelocity × hSub`），**只投影位置、不回推速度**：推开量要是除以 h 变成速度，每个子步都会额外注入一份外扩速度，两层叠着的布会一路飞开停不住；逐对清零靠拢法向速度也不行，同一个粒子被六个对家连续清会自我放大。`selfCollisionCount()` / `Scene2::softSelfContactCount()` / `Scene3::softSelfContactCount()` 看得见解开了多少对。开启后布能自己撑开、不会第二层穿到第一层下面，代价是每子步多一次网格重建。
+
+```cpp
+// makeLattice 铺在前两个轴上（2D 是软垫、3D 是一张竖着的布），14×14 共 196 点、总重 2.5 kg，顶行钉死
+cryo::SoftBody3 cloth = cryo::SoftBody3::makeLattice(cryo::Vec3(cryo::Scalar(0), cryo::Scalar(2), cryo::Scalar(0)),
+                                                     cryo::Vec3(cryo::Scalar(2), cryo::Scalar(2), cryo::Scalar(0)), 14, 14,
+                                                     cryo::Scalar(2.5), cryo::Scalar(1e-5), true);
+cloth.selfThickness = cryo::Scalar(0.03);   // 约粒子半径的量级：薄了会互穿，厚了布面自己顶自己
+cloth.selfCollisionRings = 2;
+```
+
+- **跨块也撑得开**。两块软体各自开着 `selfThickness` 时，场景每个全场子步解完它俩就做一次跨块粒子碰撞（`SoftSoftCoupling<N>`）：接触距离取两块厚度之和，按逆质量份额对称推开、同样只投影位置。任一块设 0 就当它没有厚度，跨块碰撞随之关闭——所以既有场景不改一行、结果逐位不变。为了让它在本子步的位置上解而不是攒一帧再推，软体阶段改成"一个全场子步里每块软体先走一步、走完再解跨块碰撞"：`SoftBody<N>` 因此多了 `subStep(hSub, gravity, contacts)`，子步数比全场少的软体按分布只在分到的 tick 上走、子步长度仍是 `h / 自己的子Steps`，单块软体的子步序列与单独 `step()` 逐位相同（有用例锁住）。读数是 `Scene2::softSoftContactCount()` / `Scene3::softSoftContactCount()`。
+
+- **调试绘制**用 `DebugDrawFlags::SoftBodies`；`cryo_solver_lab` Demo 11（`--demo 11`）里一块钉顶行的胶块、一条只钉两角的软带、一根垂着的绳子同时在跑，Demo 12（`--demo 12`）是双向耦合：一块 22×9 的软垫躺在地上，0.6 kg 重箱和 0.25 kg 轻箱先后砸下来，垫子被压出坑、两只箱子被顶住，HUD 里 `soft contacts` 一直非零；无头汇总（`--headless N`）在场景含软体时多打一行 `soft bodies N   soft contacts N   worst link stretch x.xx %`。演示之间用 `1`–`0` 直选，`,` / `.` 前后翻。3D 侧同一个 flag 在 `cryo_sandbox3d` 里常开（`S` 键 / `--demo cloth`）：四角钉死的蹦床、挂绳与落球，粒子点用钉死色与自由色区分。
 
 ## 分层
 
@@ -372,7 +385,7 @@ scene2.softBodyMaxStretch();   // 全场最不守规矩的那条
 | 碰撞 | `cryo/collision`、`cryo/collision3` | 形状、宽相（2D 双轴扫描剪枝 SAP，按中心点方差选轴 / 3D 动态 AABB 树 + 静态块流式）、窄相（2D 分离轴 / 3D GJK + EPA，凸包配对走面法线 + 棱-棱分离轴 + 面裁剪）、流形与接触缓存 |
 | 动力学 | `cryo/dynamics` | 刚体、质量属性、积分器、2D/3D 关节 |
 | 求解器 | `cryo/solver` | 接触求解（块求解 + 按岛深度加码）、关节求解、建岛与睡眠管理 |
-| 软体 | `cryo/soft` | `SoftBody<N>`（XPBD 粒子 + 距离约束，`SoftBody2` / `SoftBody3` 是别名）、绳索/点阵工厂、`SoftBodySet<N>` 句柄容器（`SoftBodySet2` / `SoftBodySet3`）、软体↔刚体接触耦合 `SoftRigidCoupling2` / `SoftRigidCoupling3` |
+| 软体 | `cryo/soft` | `SoftBody<N>`（XPBD 粒子 + 距离约束，`SoftBody2` / `SoftBody3` 是别名）、绳索/点阵工厂、自碰撞（`selfThickness` / `selfCollisionRings`，均匀网格）、`SoftBodySet<N>` 句柄容器（`SoftBodySet2` / `SoftBodySet3`）、软体↔刚体接触耦合 `SoftRigidCoupling2` / `SoftRigidCoupling3` |
 | 世界 | `cryo/world` | `Scene2` / `Scene3`、接触事件、传感器、碰撞层、快照、统计 |
 | 查询 | `cryo/query` | 射线、形状查询 |
 | 调试 | `cryo/debug` | `DebugDrawFlags`、`DebugDrawSink2` / `DebugDrawSink3`、`Scene2::debugDraw` / `Scene3::debugDraw`（只算线段与点，不碰图形 API） |
@@ -420,14 +433,14 @@ scene3.loadSnapshot(blob.data(), blob.size());   // 读回后仿真逐位继续
 
 关节的轴、焊接的参考姿态、限位与马达参数、限位零位角、软限位的频率与阻尼、以及上一子步的预热冲量都在存档里，所以装载之后的第一步约束求解和存档前完全一样，轨迹不会分叉。
 
-2D 与 3D 都存软体：粒子的位置/速度/逆质量、每条杆的静止长度与柔度、接触半径/摩擦/接触速度上限/子步数与阻尼；逆质量按原值写（折成质量再取倒数在 float 下会差末位），所以连刚体一起跑也逐位一致。2D 快照格式升到 v3、3D 升到 v4（更早的对应存档不再可读），`loadSnapshot` 对已含软体的场景同样拒绝装载。
+2D 与 3D 都存软体：粒子的位置/速度/逆质量、每条杆的静止长度与柔度、接触半径/摩擦/接触速度上限/子步数与阻尼、自碰撞的厚度与跳圈数；逆质量按原值写（折成质量再取倒数在 float 下会差末位），所以连刚体一起跑也逐位一致。2D 快照格式升到 v4、3D 升到 v5（更早的对应存档不再可读），`loadSnapshot` 对已含软体的场景同样拒绝装载。
 
 2D 快照保留多边形顶点表原样（不做质心平移），因此 float 末位也不会漂移。
 
 ## 测试与基准
 
 ```powershell
-# 四个配置全部为 377 条用例
+# 四个配置全部为 388 条用例
 .\build\vs2026\tests\RelWithDebInfo\cryo_tests.exe
 .\build\vs2026\tests\Debug\cryo_tests.exe
 .\build\gcc_tests.exe            # GCC float
@@ -474,10 +487,11 @@ ctest -C RelWithDebInfo -L perf --output-on-failure
 | `Y` | 生成两根摆臂（左边球形关节限位 25°、右边不限），锥形限位连同锥面射线一起画出来 |
 | `Z` | 生成一片水平桨叶（球形关节扭转限位 ±30°），给一记绕竖轴的角冲量，转到边界就被顶住 |
 | `X` | 生成两根摆臂，锥形限位都是 25°，左边硬限位、右边 3 Hz 软限位（`--demo soft`），同一脚横踢看得出一个停在锥面、一个先陷再弹回 |
-| `B` / `O` / `M` | 叠加显示 AABB / 接触点与法线 / 质心（关节线常开） |
+| `B` / `O` / `M` | 叠加显示 AABB / 接触点与法线 / 质心（关节线与软体常开） |
+| `S` | 生成软体：四角钉死的 14×14 蹦床、旁边一根挂绳，再从 3.2 m 处落一个 0.8 kg 的球（`--demo cloth`），HUD 多出一行 `soft bodies / soft contacts / worst link stretch` |
 | `F11` / `H` / `Esc` | 全屏 / 帮助 / 退出 |
 
-`--shot <路径> --seconds N --camera "yaw,pitch,distance" --demo ragdoll|vehicle|both|pulley|gears|rack|break|cone|twist [--stats] [--debug "aabb,contacts,com"]` 可离屏出图，用于无窗口截图与回归对比。关节线走 `Scene3::debugDraw` 常开，所以"吊着"的东西看得出绳在哪；`--debug` 与 `B` / `O` / `M` 三个键等价。
+`--shot <路径> --seconds N --camera "yaw,pitch,distance" --demo ragdoll|vehicle|both|pulley|gears|rack|break|cone|twist|soft|cloth [--stats] [--debug "aabb,contacts,com"]` 可离屏出图，用于无窗口截图与回归对比。关节线与软体连杆走 `Scene3::debugDraw` 常开，所以"吊着"的东西看得出绳在哪、布在哪；`--debug` 与 `B` / `O` / `M` 三个键等价。
 
 2D 求解实验室（`cryo_solver_lab.exe`）是十个固定场景的循环，键 `1`–`9` `0` 切换，`B` / `O` / `M` 叠加 AABB / 接触点与法线 / 质心，`--demo N --steps M --screenshot <路径> [--debug "aabb,contacts,com"]` 离屏出图：
 

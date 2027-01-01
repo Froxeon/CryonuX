@@ -485,6 +485,24 @@ void Scene3::debugDraw(DebugDrawSink3& sink, DebugDrawFlags flags) const
             }
         });
     }
+
+    if (hasDebugFlag(flags, DebugDrawFlags::SoftBodies))
+    {
+        m_softBodies.forEach([&sink](const SoftBody3& body) {
+            const int constraintCount = body.constraintCount();
+            for (int i = 0; i < constraintCount; ++i)
+            {
+                const SoftDistance3& distance = body.distance(i);
+                sink.line(body.particlePosition(distance.a), body.particlePosition(distance.b), kDebugSoftLinkColor);
+            }
+            const int particleCount = body.particleCount();
+            for (int i = 0; i < particleCount; ++i)
+            {
+                sink.point(body.particlePosition(i), kMarkerSize,
+                           body.isPinned(i) ? kDebugSoftPinnedColor : kDebugSoftParticleColor);
+            }
+        });
+    }
 }
 
 } // namespace cryo

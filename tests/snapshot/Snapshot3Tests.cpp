@@ -85,6 +85,8 @@ std::vector<Scalar> fullSignature(const Scene3& scene)
         values.push_back(soft.contactRadius);
         values.push_back(soft.friction);
         values.push_back(soft.contactMaxVelocity);
+        values.push_back(soft.selfThickness);
+        values.push_back(static_cast<Scalar>(soft.selfCollisionRings));
         values.push_back(static_cast<Scalar>(soft.config.subSteps));
         values.push_back(soft.config.damping);
         for (int i = 0; i < soft.particleCount(); ++i)
@@ -126,6 +128,9 @@ SoftBody3 makeHorizontalCushion()
         const Vec3 p = sheet.particlePosition(i);
         sheet.setParticlePosition(i, Vec3(p.data[0], Scalar(0.06), p.data[1]));
     }
+    // 自碰撞参数也入档：给个非默认值，签名比对才真的证明它被写进去又读回来
+    sheet.selfThickness = Scalar(0.04);
+    sheet.selfCollisionRings = 1;
     return sheet;
 }
 

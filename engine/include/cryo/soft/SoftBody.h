@@ -1,6 +1,9 @@
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdint>
 #include <vector>
 
 #include "cryo/math/Math.h"
@@ -131,6 +134,10 @@ public:
     /// contacts 非空时每个子步都会回调它解软体与刚体的接触。
     void step(Scalar h, const Vec<N>& gravity, SoftContactResolver<N>* contacts = nullptr);
 
+    /// 只推进一个子步本身，不再细分：场景要把多块软体交错推进（并插进块间碰撞）时用它。
+    /// 单块自己跑仍走 step()，两者子步长度与顺序一致，结果逐位相同。
+    void subStep(Scalar hSub, const Vec<N>& gravity, SoftContactResolver<N>* contacts = nullptr);
+
     /// 粒子的接触半径（米）。粒子是点，给它一个半径才会被刚体表面挡住而不是穿过去。
     /// `makeLattice` 会把它设成格距的一半：点阵是用点表示的曲面，半径只有格距一个零头时，
     /// 刚体会从格子缝里漏过去，看起来就像软垫不挡东西。绳索不带这个推断，需要多粗自己给。
@@ -144,11 +151,29 @@ public:
     /// 子步末尾按 (x - x_prev)/h 回推速度就会得到几十 m/s 的假弹射，整块软体会被自己踢飞。
     Scalar contactMaxVelocity{Scalar(2)};
 
+    /// 自碰撞厚度（米）：同一块软体里两个粒子的中心距小于两倍它，就互相推开。
+    /// 0 表示关闭（默认），此时不建网格、不留任何开销。
+    /// 布折回来压在自己身上时靠它撑开，不然第二层会直接穿到第一层下面去。
+    /// 推开只改位置、不改速度（速度由下一子步的 (x - x_prev)/h 自然跟上），
+    /// 否则每次投影都会额外注入一份外扩速度，两层布会一路飞开停不住。
+    Scalar selfThickness{Scalar(0)};
+
+    /// 自碰撞跳过几圈邻居：约束图上距离 ≤ 该值的粒子对不互相推。
+    /// 1 只跳直接连着的两点，2（默认）连"共用一个邻居"的也跳——
+    /// 布面折得紧时相邻点本来就近在咫尺，不跳会跟弹簧约束互相对抗，抖成蜂窝。
+    int selfCollisionRings{2};
+
+    /// 上一次子步里实际解开的自碰撞对数（关闭时为 0）。
+    int selfCollisionCount() const { return m_selfContactCount; }
+
     Config config;
 
 private:
     void stepOnce(Scalar hSub, const Vec<N>& gravity);
     void solveDistances(Scalar hSub);
+    void resolveSelfCollisions(Scalar hSub);
+    void rebuildSelfExclusions();
+    std::uint64_t selfPairKey(int a, int b) const;
 
     std::vector<SoftParticle<N>> m_particles;
     std::vector<SoftDistance> m_distances;
@@ -158,6 +183,15 @@ private:
     std::vector<Scalar> m_lambdas;
     /// 本次 step 的接触求解器，只在 step/stepOnce 期间有效。
     SoftContactResolver<N>* m_contacts{nullptr};
+
+    /// 自碰撞要跳过哪些粒子对：拓扑变了才重建，升序存成 key 表方便二分查。
+    std::vector<std::uint64_t> m_selfExcluded;
+    bool m_selfExclusionsDirty{true};
+    int m_selfContactCount{0};
+    /// 均匀网格的复用缓冲：桶头、链式下一跳、每个粒子落在哪个格子。
+    std::vector<int> m_selfBucketHead;
+    std::vector<int> m_selfBucketNext;
+    std::vector<std::array<int, N>> m_selfCellOf;
 };
 
 namespace soft_detail
@@ -181,6 +215,9 @@ void SoftBody<N>::clear()
     m_distances.clear();
     m_previousPositions.clear();
     m_lambdas.clear();
+    m_selfExcluded.clear();
+    m_selfExclusionsDirty = true;
+    m_selfContactCount = 0;
 }
 
 template <int N>
@@ -194,6 +231,7 @@ int SoftBody<N>::addParticle(const Vec<N>& position, Scalar mass)
     const int index = static_cast<int>(m_particles.size());
     m_particles.push_back(particle);
     m_previousPositions.push_back(position);
+    m_selfExclusionsDirty = true;
     return index;
 }
 
@@ -254,6 +292,7 @@ int SoftBody<N>::addDistance(int a, int b, Scalar restLength, Scalar compliance)
     const int index = static_cast<int>(m_distances.size());
     m_distances.push_back(distance);
     m_lambdas.push_back(Scalar(0));
+    m_selfExclusionsDirty = true;
     return index;
 }
 
@@ -476,11 +515,22 @@ void SoftBody<N>::step(Scalar h, const Vec<N>& gravity, SoftContactResolver<N>* 
 
     const int subSteps = config.subSteps > 0 ? config.subSteps : 1;
     const Scalar hSub = h / Scalar(subSteps);
-    m_contacts = contacts;
     for (int i = 0; i < subSteps; ++i)
     {
-        stepOnce(hSub, gravity);
+        subStep(hSub, gravity, contacts);
     }
+}
+
+template <int N>
+void SoftBody<N>::subStep(Scalar hSub, const Vec<N>& gravity, SoftContactResolver<N>* contacts)
+{
+    if (hSub <= Scalar(0) || m_particles.empty())
+    {
+        return;
+    }
+
+    m_contacts = contacts;
+    stepOnce(hSub, gravity);
     m_contacts = nullptr;
 }
 
@@ -522,6 +572,10 @@ void SoftBody<N>::stepOnce(Scalar hSub, const Vec<N>& gravity)
         }
         particle.velocity = (particle.position - m_previousPositions[static_cast<std::size_t>(i)]) * inverseStep;
     }
+
+    // 3.5 自碰撞：同一块软体别穿过自己。
+    //     只投影位置、不碰速度：推开量若回推成速度，每子步都会往外弹射一次，分层会一路飞开停不住。
+    resolveSelfCollisions(hSub);
 
     // 4. 接触：位置与速度都由它改，但**不参与**上面那次回推。
     //    推出去的量若除以 h 变成速度，等于每个子步弹射一次，整块软体会被自己踢飞。
@@ -568,6 +622,193 @@ void SoftBody<N>::solveDistances(Scalar hSub)
         const Vec<N> correction = direction * deltaLambda;
         particleA.position -= correction * particleA.inverseMass;
         particleB.position += correction * particleB.inverseMass;
+    }
+}
+
+template <int N>
+std::uint64_t SoftBody<N>::selfPairKey(int a, int b) const
+{
+    const int low = a < b ? a : b;
+    const int high = a < b ? b : a;
+    return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(low)) << 32) |
+           static_cast<std::uint64_t>(static_cast<std::uint32_t>(high));
+}
+
+/// 排除表：约束图上距离 ≤ selfCollisionRings 的粒子对。
+/// 相邻点本来就靠得比两倍厚度还近，不排除的话弹簧与自碰撞会互相对抗。
+template <int N>
+void SoftBody<N>::rebuildSelfExclusions()
+{
+    m_selfExcluded.clear();
+    m_selfExclusionsDirty = false;
+    const int count = particleCount();
+    if (count < 2 || selfCollisionRings <= 0)
+    {
+        return;
+    }
+
+    std::vector<std::vector<int>> adjacency(static_cast<std::size_t>(count));
+    for (const SoftDistance& distance : m_distances)
+    {
+        adjacency[static_cast<std::size_t>(distance.a)].push_back(distance.b);
+        adjacency[static_cast<std::size_t>(distance.b)].push_back(distance.a);
+    }
+
+    // 逐点做一圈有界 BFS：邻居表是固定的，节点顺序固定，结果与遍历顺序无关
+    std::vector<int> depth(static_cast<std::size_t>(count), -1);
+    std::vector<int> touched;
+    for (int i = 0; i < count; ++i)
+    {
+        touched.clear();
+        touched.push_back(i);
+        depth[static_cast<std::size_t>(i)] = 0;
+        for (std::size_t head = 0; head < touched.size(); ++head)
+        {
+            const int node = touched[head];
+            if (depth[static_cast<std::size_t>(node)] >= selfCollisionRings)
+            {
+                continue;
+            }
+            const int nextDepth = depth[static_cast<std::size_t>(node)] + 1;
+            for (const int neighbour : adjacency[static_cast<std::size_t>(node)])
+            {
+                if (depth[static_cast<std::size_t>(neighbour)] >= 0)
+                {
+                    continue;
+                }
+                depth[static_cast<std::size_t>(neighbour)] = nextDepth;
+                touched.push_back(neighbour);
+            }
+        }
+        for (const int node : touched)
+        {
+            if (node > i)
+            {
+                m_selfExcluded.push_back(selfPairKey(i, node));
+            }
+            depth[static_cast<std::size_t>(node)] = -1;
+        }
+    }
+
+    std::sort(m_selfExcluded.begin(), m_selfExcluded.end());
+    m_selfExcluded.erase(std::unique(m_selfExcluded.begin(), m_selfExcluded.end()), m_selfExcluded.end());
+}
+
+/// 自碰撞：均匀网格里抓中心距小于两倍厚度的粒子对，按逆质量份额分开，再清掉相对法向速度。
+/// 每子步重建网格，所以粒子被推走之后不会读到过期的格子。
+template <int N>
+void SoftBody<N>::resolveSelfCollisions(Scalar hSub)
+{
+    m_selfContactCount = 0;
+    const int count = particleCount();
+    if (selfThickness <= Scalar(0) || count < 2)
+    {
+        return;
+    }
+    if (m_selfExclusionsDirty)
+    {
+        rebuildSelfExclusions();
+    }
+
+    const Scalar minDistance = selfThickness * Scalar(2);
+    const Scalar cellSize = minDistance;
+    const Scalar maxPush = contactMaxVelocity * hSub;
+
+    // 桶数取 2 的幂、粒子的两倍：绳子这类一维软体不会全挤进一个桶
+    std::size_t bucketCount = 64;
+    while (bucketCount < static_cast<std::size_t>(count) * 2)
+    {
+        bucketCount <<= 1;
+    }
+    m_selfBucketHead.assign(bucketCount, -1);
+    m_selfBucketNext.assign(static_cast<std::size_t>(count), -1);
+    m_selfCellOf.resize(static_cast<std::size_t>(count));
+
+    const auto cellOf = [cellSize](const Vec<N>& position, std::array<int, N>& cell) {
+        for (int axis = 0; axis < N; ++axis)
+        {
+            cell[static_cast<std::size_t>(axis)] =
+                static_cast<int>(std::floor(position.data[axis] / cellSize));
+        }
+    };
+    const auto hashCell = [bucketCount](const std::array<int, N>& cell) {
+        std::uint32_t hash = 2166136261u;
+        for (int axis = 0; axis < N; ++axis)
+        {
+            hash = (hash ^ static_cast<std::uint32_t>(cell[static_cast<std::size_t>(axis)])) * 16777619u;
+        }
+        return static_cast<std::size_t>(hash) & (bucketCount - 1);
+    };
+
+    for (int i = 0; i < count; ++i)
+    {
+        std::array<int, N> cell{};
+        cellOf(m_particles[static_cast<std::size_t>(i)].position, cell);
+        m_selfCellOf[static_cast<std::size_t>(i)] = cell;
+        const std::size_t bucket = hashCell(cell);
+        m_selfBucketNext[static_cast<std::size_t>(i)] = m_selfBucketHead[bucket];
+        m_selfBucketHead[bucket] = i;
+    }
+
+    // 3^N 个邻格按固定顺序扫，粒子对只处理 i < j，结果与桶顺序一起确定
+    std::array<int, N> neighbourCell{};
+    for (int i = 0; i < count; ++i)
+    {
+        const std::array<int, N> cell = m_selfCellOf[static_cast<std::size_t>(i)];
+        int offsets = 1;
+        for (int axis = 0; axis < N; ++axis)
+        {
+            offsets *= 3;
+        }
+        for (int code = 0; code < offsets; ++code)
+        {
+            int remainder = code;
+            for (int axis = 0; axis < N; ++axis)
+            {
+                const int step = remainder % 3 - 1;
+                remainder /= 3;
+                neighbourCell[static_cast<std::size_t>(axis)] = cell[static_cast<std::size_t>(axis)] + step;
+            }
+
+            for (int candidate = m_selfBucketHead[hashCell(neighbourCell)]; candidate >= 0;
+                 candidate = m_selfBucketNext[static_cast<std::size_t>(candidate)])
+            {
+                if (candidate <= i)
+                {
+                    continue;
+                }
+                if (m_selfCellOf[static_cast<std::size_t>(candidate)] != neighbourCell)
+                {
+                    continue;
+                }
+                if (std::binary_search(m_selfExcluded.begin(), m_selfExcluded.end(), selfPairKey(i, candidate)))
+                {
+                    continue;
+                }
+
+                SoftParticle<N>& particleA = m_particles[static_cast<std::size_t>(i)];
+                SoftParticle<N>& particleB = m_particles[static_cast<std::size_t>(candidate)];
+                const Scalar weightSum = particleA.inverseMass + particleB.inverseMass;
+                if (weightSum <= Scalar(0))
+                {
+                    continue;
+                }
+
+                Vec<N> delta = particleB.position - particleA.position;
+                const Scalar distance = length(delta);
+                if (distance >= minDistance)
+                {
+                    continue;
+                }
+                const Vec<N> normal = distance > kEpsilon ? delta / distance : soft_detail::fallbackDirection<N>();
+
+                // 位置：按逆质量份额分开，单子步的推开量封顶（深重叠要分几个子步慢慢吐）
+                const Scalar push = std::min(minDistance - distance, maxPush) / weightSum;
+                particleA.position -= normal * (push * particleA.inverseMass);
+                particleB.position += normal * (push * particleB.inverseMass);
+                ++m_selfContactCount;
+            }
+        }
     }
 }
 

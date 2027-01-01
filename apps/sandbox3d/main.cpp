@@ -12,6 +12,7 @@
 //   1 / 2 / 3 / 4   切换 方块 / 球 / 胶囊 / 凸包
 //   [ / ]           缩小 / 放大待生成物体
 //   Space           往中心上方丢一把物体
+//   S               软体：四角钉死的蹦床 + 落球 + 一根挂绳
 //   E               从中心向外爆冲一次
 //   C               清掉所有动态物体
 //   R               重置成初始的砖堆
@@ -37,6 +38,7 @@
 #include "cryo/debug/DebugDraw.h"
 #include "cryo/modules/Ragdoll3.h"
 #include "cryo/modules/RaycastVehicle3.h"
+#include "cryo/soft/SoftBodySet3.h"
 #include "cryo/world/Scene3.h"
 
 using namespace cryo;
@@ -677,6 +679,8 @@ void renderGround(const View& view)
 
 Scene3 gScene;
 std::vector<BodyHandle> gBodies;
+/// 软体不在 gBodies 里（它们不是刚体），清场与重建都得单独过一遍句柄。
+std::vector<SoftBodyHandle> gSoftBodies;
 /// 载具要每步施加悬挂力，所以必须在沙盒里活一份；
 /// 布娃娃是纯刚体 + 关节，塞进 gBodies 就能渲染、能清场，不需要额外持有。
 RaycastVehicle3 gVehicle;
@@ -769,6 +773,15 @@ BodyHandle spawnShape(ShapeType3 type, Scalar size, const Vec3& position, const 
     return handle;
 }
 
+void clearSoftBodies()
+{
+    for (const SoftBodyHandle handle : gSoftBodies)
+    {
+        gScene.destroySoftBody(handle);
+    }
+    gSoftBodies.clear();
+}
+
 void clearDynamicBodies()
 {
     // 载具的底盘也在 gBodies 里：先把它摘出来交给载具自己删，
@@ -785,6 +798,8 @@ void clearDynamicBodies()
         gScene.destroyBody(handle);
     }
     gBodies.clear();
+
+    clearSoftBodies();
 }
 
 void applyGravitySetting()
@@ -1147,10 +1162,11 @@ struct SandboxDebugSink final : DebugDrawSink3
     }
 };
 
-/// 关节线常开（否则吊着的东西看起来像在飞），AABB / 接触点 / 质心按开关叠加。
+/// 关节线常开（否则吊着的东西看起来像在飞），软体连杆与粒子也常开；
+/// AABB / 接触点 / 质心按开关叠加。
 void renderDebugOverlay(const View& view)
 {
-    DebugDrawFlags flags = DebugDrawFlags::Joints;
+    DebugDrawFlags flags = DebugDrawFlags::Joints | DebugDrawFlags::SoftBodies;
     if (gShowAabb)
     {
         flags = flags | DebugDrawFlags::Aabbs;
@@ -1328,6 +1344,53 @@ void spawnSoftLimit()
     addArm(Scalar(0.9), true);
 }
 
+/// 软体：一张四角钉死的蹦床 + 一个从高处落下的球，旁边再挂一根绳。
+/// 布在 X-Z 平面上铺开（`makeLattice` 铺的是前两个轴 X-Y，这里把 Y 换到 Z），四角钉死。
+/// 14×14 而不是 10×10：格距太粗时球会从格子缝里陷进去半截。
+void spawnSoftCloth()
+{
+    clearSoftBodies();
+
+    const Scalar half = Scalar(1.5);
+    const int cols = 14;
+    const int rows = 14;
+    SoftBody3 sheet = SoftBody3::makeLattice(Vec3(-half, -half, Scalar(0)), Vec3(Scalar(2) * half, Scalar(2) * half,
+                                                                                  Scalar(0)),
+                                             cols, rows, Scalar(2.5), Scalar(1e-5));
+    for (int i = 0; i < sheet.particleCount(); ++i)
+    {
+        const Vec3 p = sheet.particlePosition(i);
+        sheet.setParticlePosition(i, Vec3(p.data[0], Scalar(1.2), p.data[1]));
+    }
+    sheet.pin(0);
+    sheet.pin(cols - 1);
+    sheet.pin((rows - 1) * cols);
+    sheet.pin(rows * cols - 1);
+    gSoftBodies.push_back(gScene.addSoftBody(sheet));
+
+    // 旁边挂一根绳：钉死的粒子换色，一眼能看出哪端固定
+    gSoftBodies.push_back(gScene.addSoftBody(
+        SoftBody3::makeRope(Vec3(Scalar(2.4), Scalar(3.2), Scalar(0)), Vec3(Scalar(2.4), Scalar(1.4), Scalar(0)), 8,
+                            Scalar(0.6), Scalar(0))));
+
+    // 0.8 kg 的球：球太重、布又太软时，球会像穿过帘子一样从网格里压下去
+    const Scalar radius = Scalar(0.35);
+    MassData3 ballMass;
+    ballMass.mass = Scalar(0.8);
+    const Scalar inertia = Scalar(0.4) * Scalar(0.8) * radius * radius;
+    ballMass.localInertia = Inertia3::fromDiagonal(Vec3(inertia, inertia, inertia));
+    BodyDef3 ballDef;
+    ballDef.setType(BodyType::Dynamic)
+        .setPosition(Vec3(Scalar(0), Scalar(3.2), Scalar(0)))
+        .setMassData(ballMass)
+        .setMaterial(Scalar(0.5), Scalar(0));
+    const BodyHandle ball = gScene.createBody(ballDef);
+    gScene.setShape(ball, Shape3::makeSphere(radius));
+    gBodies.push_back(ball);
+
+    gScene.wakeAll();
+}
+
 void renderScene()
 {
     const View view = buildView();
@@ -1409,12 +1472,20 @@ void drawHud()
                   gGravity ? "on" : "off", gPaused ? "PAUSED" : "running");
     line(buffer);
 
+    if (gScene.softBodyCount() > 0)
+    {
+        std::snprintf(buffer, sizeof(buffer), "soft bodies %d   soft contacts %d   worst link stretch %.2f %%",
+                      gScene.softBodyCount(), gScene.softContactCount(),
+                      static_cast<double>(gScene.softBodyMaxStretch() * Scalar(100)));
+        line(buffer);
+    }
+
     if (gShowHelp)
     {
         y += 6;
         SetTextColor(gMemoryDc, RGB(140, 156, 178));
         line("LMB drag orbit   MMB drag pan   wheel zoom   RMB click spawn at cursor");
-        line("1 box   2 sphere   3 capsule   4 hull   [ ] size   Space drop   E explode");
+        line("1 box   2 sphere   3 capsule   4 hull   [ ] size   Space drop   E explode   S soft cloth");
         line("T ragdoll   V vehicle   U pulley   K gears   L rack   C clear   R reset   P pause   N step   G gravity");
         line("J breakable   X soft limit   Y cone limit   Z twist limit   B aabbs   O contacts   M centers of mass   F11 fullscreen   H help");
     }
@@ -1579,6 +1650,9 @@ void handleKeyDown(int key)
         break;
     case 'Z':
         spawnTwistLimit();
+        break;
+    case 'S':
+        spawnSoftCloth();
         break;
     case 'H':
         gShowHelp = !gShowHelp;
@@ -1804,6 +1878,10 @@ int renderShot(const char* path, double seconds, const char* cameraSpec, const c
         {
             spawnSoftLimit();
         }
+        else if (std::strcmp(demo, "cloth") == 0)
+        {
+            spawnSoftCloth();
+        }
     }
 
     // 可选：固定机位拍对比图，避免"每次截图角度都不一样"
@@ -1845,6 +1923,11 @@ int renderShot(const char* path, double seconds, const char* cameraSpec, const c
 
     std::printf("bodies=%d pairs=%d contacts=%d awake=%d KE=%.1f\n", gScene.bodyCount(), gScene.lastPairCount(),
                 gScene.contactPointCount(), gScene.awakeBodyCount(), static_cast<double>(gScene.kineticEnergy()));
+    if (gScene.softBodyCount() > 0)
+    {
+        std::printf("soft bodies=%d soft contacts=%d stretch=%.2f%%\n", gScene.softBodyCount(),
+                    gScene.softContactCount(), static_cast<double>(gScene.softBodyMaxStretch() * Scalar(100)));
+    }
 
     if (wantStats)
     {

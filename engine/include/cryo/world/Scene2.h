@@ -14,6 +14,7 @@
 #include "cryo/solver/SleepManager.h"
 #include "cryo/soft/SoftBodySet2.h"
 #include "cryo/soft/SoftShapeContact2.h"
+#include "cryo/soft/SoftSoftCoupling.h"
 #include "cryo/world/ContactEvent.h"
 #include "cryo/world/SceneStats.h"
 
@@ -207,6 +208,12 @@ public:
     /// 上一子步软体交给刚体的法向冲量（N·s）：软体撑起刚体的直接证据。
     Scalar softRigidImpulse() const { return m_softCoupling.normalImpulse(); }
 
+    /// 上一子步判掉的自碰撞对数（各软体求和）；软体没开 selfThickness 时恒为 0。
+    int softSelfContactCount() const;
+
+    /// 上一子步判掉的跨块软体碰撞对数；参与的软体都开着 selfThickness 才可能非零。
+    int softSoftContactCount() const { return m_softSoftCoupling.contactCount(); }
+
     World2& world() { return m_world; }
     const World2& world() const { return m_world; }
     CollisionWorld& collision() { return m_collision; }
@@ -383,6 +390,8 @@ private:
     SoftBodySet2 m_softBodies;
     /// 软体与刚体的接触求解器：只持有 m_world / m_collision 的引用，所以必须声明在它们之后。
     SoftRigidCoupling2 m_softCoupling{m_world, m_collision};
+    /// 跨块软体的粒子碰撞（块内自碰撞在 SoftBody 里，这里只管不同块之间）。
+    SoftSoftCoupling<2> m_softSoftCoupling;
     std::set<std::uint64_t> m_jointFilterPairs;
     /// 上一子步的流形（按配对键排序）：预热之外，事件差分也靠它。
     std::vector<std::pair<std::uint64_t, Manifold>> m_previousManifolds;

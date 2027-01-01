@@ -46,6 +46,11 @@
 - `DebugDrawFlags::SoftBodies`：约束画连杆、粒子画点、钉死点换色；`cryo_solver_lab` 新增 Demo 11（钉顶行的胶块 + 只钉两角的软带 + 垂下的绳）与 Demo 12（22×9 软垫承住 0.6 kg 与 0.25 kg 两只落箱的双向耦合），`,` / `.` 可在演示间前后翻，无头汇总在含软体时多打一行最差连杆伸长
 - `SoftBodySet<N>`：软体容器按维度模板化（实现搬进头文件），`SoftBodySet2` / `SoftBodySet3` 都是别名
 - 3D 软体接入：`SoftShapeContact3` / `SoftRigidCoupling3` 与 2D 版逐条对齐（位置只推粒子、相对法向速度双向清零、冲量式摩擦、反作用即时写回、`contactMaxVelocity` 限幅），差异是等效逆质量要过世界惯量张量（`n·(I⁻¹(r×n)×r)`）、摩擦切向取相对切向速度的方向；`Scene3` 新增 `addSoftBody` / `destroySoftBody` / `getSoftBody` / `softBodyCount` / `softBodies` / `softBodyMaxStretch` / `softContactCount` / `softRigidImpulse`，软体阶段排在位置修正之后、整岛休眠之前，形状来源由场景在构造时注入宽相查询（`setShapeCollector`），软体层不依赖 `Scene3`
+- 3D 软体可视化：`Scene3::debugDraw` 补上 `SoftBodies` 分支（约束画连杆、粒子画点、钉死点换色，与 2D 口径一致）；`cryo_sandbox3d` 按 `S` 生成四角钉死的 14×14 蹦床 + 挂绳 + 0.8 kg 落球（`--demo cloth`），软体常开显示、清场时软体句柄一并销毁，HUD 在含软体时多打一行 `soft bodies / soft contacts / worst link stretch`，`--shot` 汇总同样多打一行软体统计（格距取到 3/13 且连杆柔度 1e-5，球才停在网上而不是从网格里压下去）
+- 软体自碰撞：`SoftBody<N>` 新增 `selfThickness`（默认 0 = 关闭，不开就不建网格、零开销）与 `selfCollisionRings`（默认 2，约束图上距离 ≤ 该值的粒子对交给弹簧、自碰撞不掺和；布折得紧时相邻点本来就近在咫尺，不跳会跟约束互相对抗，抖成蜂窝）。每子步在距离投影之后跑一次均匀网格（桶数取粒子数两倍以上的 2 的幂，FNV-1a 哈希 + 3^N 邻格扫描，只处理 `candidate > i`，再按粒子落格过滤哈希碰撞），中心距小于 `2 × selfThickness` 的对按逆质量份额对称推开、单子步推开量封顶 `contactMaxVelocity × hSub`。推开**只改位置、不碰速度**：速度由下一子步的 `(x − x_prev)/h` 自然跟上；若把推开量回推成速度，每个子步都会额外注入一份外扩速度，两层布会一路飞开停不住（实测两层绳稳态该停在 0.5 m，改回推会飞到 1.05 m），逐对清零靠拢法向速度同样不行——同一粒子被六个对家连续清零会自我放大，实测把相对速度顶到 0.72 m/s。`selfCollisionCount()` 给本子步解开的对数，`Scene2` / `Scene3` 新增 `softSelfContactCount()`（逐块软体求和）；参数随快照入档（2D 由 v3 升到 v4、3D 由 v4 升到 v5，更早的存档不再可读）
+- 跨块软体碰撞：`SoftSoftCoupling<N>`（`SoftSoftCoupling2` / `SoftSoftCoupling3` 由 `SoftBodySet<N>` 直接实例化）把不同软体的粒子按一次均匀网格（3^N 邻格 + 逆质量份额对称推开）分开，接触距离取两块 `selfThickness` 之和——某一块设 0 就当它没有厚度，跨块碰撞随之关闭，所以既有场景一行不改、行为逐位不变。同一块软体内部的粒子对仍归 `SoftBody::resolveSelfCollisions()`，这里只判跨块的对，不会把同一对推两次。推开同样只投影位置、不碰速度，单子步封顶取两块 `contactMaxVelocity` 的较小值
+- 软体交错推进：`Scene2` / `Scene3` 的软体阶段改成"一个全场子步里每块软体先走一步、走完再解一次跨块粒子碰撞"，为此 `SoftBody<N>` 新增 `subStep(hSub, gravity, contacts)`（`step()` 内部改为循环调用它）。子步数比全场少的软体按 Bresenham 分布只在分到的 tick 上走，子步长度仍是 `h / 自己的子Steps`，所以单块软体的子步序列与单独 `step()` 逐位相同（有用例锁这条）；`SoftRigidCoupling2::beginStep()` 的"每子步清一次统计"也随之落到每个全场子步上
+- 观测量：`Scene2::softSoftContactCount()` / `Scene3::softSoftContactCount()`，读上一子步解开的跨块对数；5 条新用例（2D 两条平行绳分开到 0.4、任一侧厚度为 0 则不碰、逐位可复现、单块子步序列不变、3D 两张布沿 z 叠着分开到 0.4）
 
 **查询与高层组件**
 
@@ -68,11 +73,11 @@
 - 球形关节锥形限位：`JointDef3::setConeLimit(轴A, 轴B, 半角)` / `setConeLimit(半角)`，把 B 侧轴相对 A 侧轴的夹角卡在上限内（两侧轴各写在自己的局部系，零向量按 +Y）；实现是一条单边角向速度行（只准把夹角收小）加位置迭代里的回推，摆到边界停住、往回摆完全自由，实测过冲约 2°；参数随快照入档，`Scene3` 快照格式版本由 1 升到 2（旧的 3D 存档不再可读）
 - 球形关节扭转限位：`JointDef3::setTwistLimit(lower, upper)`，把 B 相对 A 绕 A 侧轴的自转角卡在区间内（swing-twist 投影取自转角，摆动不计扭转，取在 (-π, π] 上）；与锥形限位可同时开启，各管一项误差、互不干扰；同样是单边速度行加位置回推，实测稳态余量约 2°，参数随快照入档
 - 软限位：`JointDef2::setLimitSoftness(频率, 阻尼比)` / `JointDef3::setLimitSoftness(频率, 阻尼比)`，把限位从"撞上就停"换成弹簧-阻尼（频率越低越软，`0` 退回硬限位；配方为 `a1 = 2ζ + hω`、`a2 = hω·a1` 的有效质量缩放 + 冲量衰减 + 越界量转目标速度），软限位只在真越界后激活、区间内不做阻尼，位置修正让位给速度层的弹簧-阻尼；覆盖 2D 铰链/滑轨与 3D 铰链/滑轨、球形关节锥形与扭转限位，参数随快照入档（`Scene2` 快照格式由 1 升到 2、`Scene3` 由 2 升到 3，更早的存档不再可读）
-- 交互式沙盒：`cryo_sandbox2d`、`cryo_sandbox3d`，以及 `cryo_collision_lab`、`cryo_solver_lab`（Demo 7 是 2D 滑轮、Demo 8 是 2D 齿轮传动；3D 沙盒按 K 键生成齿轮传动演示、按 L 键生成齿条传动演示、按 J 键生成可断绳演示、按 Y 键生成锥形限位对照演示、按 Z 键生成扭转限位演示、按 X 键生成软硬限位对照演示，`B` / `O` / `M` 切换 AABB、接触点与法线、质心，关节线改走 `Scene3::debugDraw` 常开并支持 `--debug "aabb,contacts,com"`；2D 求解实验室同样支持 `B` / `O` / `M` 与 `--debug`，走 `Scene2::debugDraw`，Demo 9 是 2D 齿条传动、Demo 10 是可断绳）
+- 交互式沙盒：`cryo_sandbox2d`、`cryo_sandbox3d`，以及 `cryo_collision_lab`、`cryo_solver_lab`（Demo 7 是 2D 滑轮、Demo 8 是 2D 齿轮传动；3D 沙盒按 K 键生成齿轮传动演示、按 L 键生成齿条传动演示、按 J 键生成可断绳演示、按 Y 键生成锥形限位对照演示、按 Z 键生成扭转限位演示、按 X 键生成软硬限位对照演示、按 S 键生成软体蹦床演示，`B` / `O` / `M` 切换 AABB、接触点与法线、质心，关节线与软体改走 `Scene3::debugDraw` 常开并支持 `--debug "aabb,contacts,com"`；2D 求解实验室同样支持 `B` / `O` / `M` 与 `--debug`，走 `Scene2::debugDraw`，Demo 9 是 2D 齿条传动、Demo 10 是可断绳）
 
 ### 质量门槛
 
-- 单元测试 377 条，四个配置全绿：MSVC RelWithDebInfo、MSVC Debug、GCC float、GCC double，均在 C++23 下编译
+- 单元测试 388 条，四个配置全绿：MSVC RelWithDebInfo、MSVC Debug、GCC float、GCC double，均在 C++23 下编译
 - 确定性用例：状态哈希比对单线程与 2/4/8 线程的最终状态，要求逐位一致
 - fuzz 用例：退化几何（超大速度、深穿透、零面积多边形、共面接触）随机轰炸，要求不崩、不出 NaN
 - 场景基准与性能预算：`cryo_scenebench --budget` 作为 CTest 用例（`ctest -L perf`），五个场景的预算按 120 Hz 子步计
@@ -83,5 +88,5 @@
 - 凸多边形上限 8 顶点；3D 凸包上限 24 顶点 / 32 面，分离轴为两侧面法线加棱-棱叉积轴（每侧只取最朝向对方的 8 条棱），更极端的深穿透仍按单点接触处理
 - 球形关节的扭转限位取自转角在 (-π, π] 上的取值，跨过 ±π 的限位区间没有意义；2D 与 3D 关节各有八种（含齿条-齿轮）；3D 齿轮用"两体各带局部轴 + 相位解卷绕"实现，而不是引用两个已有关节的多体约束，所以它耦合的是两根轴的转速，不负责轮齿几何与接触
 - EPA 有面数/顶点护栏，极端深穿透时会回退到近似穿透深度而不是精确解
-- 软体核心与容器都已是模板（`SoftBody<N>` / `SoftBodySet<N>`），2D 与 3D 都接进了各自的场景与刚体接触，也都能存进快照；软体之间不自碰撞；不含流体与破碎
+- 软体核心与容器都已是模板（`SoftBody<N>` / `SoftBodySet<N>`），2D 与 3D 都接进了各自的场景与刚体接触，也都能存进快照；同一块软体内可以自碰撞，不同软体之间也有粒子级碰撞（都靠 `selfThickness` 打开，0 即关闭）；不含流体与破碎
 - 并行只在求解与逐体 pass 上，宽相与窄相的并行按世界坐标分段，不含 GPU 路径

@@ -59,6 +59,7 @@
 #include "cryo/soft/SoftBody2.h"
 #include "cryo/soft/SoftBodySet2.h"
 #include "cryo/soft/SoftShapeContact2.h"
+#include "cryo/soft/SoftSoftCoupling.h"
 
 // world（场景入口、事件、统计）
 #include "cryo/world/ContactEvent.h"

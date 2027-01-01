@@ -14,7 +14,7 @@ using snapshot_detail::Reader;
 using snapshot_detail::Writer;
 
 constexpr char kMagic[8] = {'C', 'R', 'Y', 'O', 'S', 'N', 'P', '3'};
-constexpr std::uint32_t kFormatVersion = 4;
+constexpr std::uint32_t kFormatVersion = 5;
 
 } // namespace
 
@@ -176,6 +176,8 @@ void Scene3::saveSnapshot(std::vector<std::uint8_t>& out) const
         writer.scalar(soft.contactRadius);
         writer.scalar(soft.friction);
         writer.scalar(soft.contactMaxVelocity);
+        writer.scalar(soft.selfThickness);
+        writer.u8(static_cast<std::uint8_t>(soft.selfCollisionRings < 0 ? 0 : soft.selfCollisionRings));
 
         writer.u32(static_cast<std::uint32_t>(soft.particleCount()));
         for (int i = 0; i < soft.particleCount(); ++i)
@@ -442,8 +444,11 @@ bool Scene3::loadSnapshot(const std::uint8_t* data, std::size_t size)
         Scalar contactRadius = 0;
         Scalar friction = 0;
         Scalar contactMaxVelocity = 0;
+        Scalar selfThickness = 0;
+        std::uint8_t selfCollisionRings = 0;
         if (!reader.u8(subSteps) || !reader.scalar(damping) || !reader.scalar(contactRadius) ||
-            !reader.scalar(friction) || !reader.scalar(contactMaxVelocity))
+            !reader.scalar(friction) || !reader.scalar(contactMaxVelocity) || !reader.scalar(selfThickness) ||
+            !reader.u8(selfCollisionRings))
         {
             return false;
         }
@@ -455,6 +460,8 @@ bool Scene3::loadSnapshot(const std::uint8_t* data, std::size_t size)
         soft.contactRadius = contactRadius;
         soft.friction = friction;
         soft.contactMaxVelocity = contactMaxVelocity;
+        soft.selfThickness = selfThickness;
+        soft.selfCollisionRings = static_cast<int>(selfCollisionRings);
 
         std::uint32_t particleCount = 0;
         if (!reader.u32(particleCount))

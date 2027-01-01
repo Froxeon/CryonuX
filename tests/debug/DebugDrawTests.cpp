@@ -8,6 +8,7 @@
 #include "cryo/collision3/Shape3.h"
 #include "cryo/debug/DebugDraw.h"
 #include "cryo/dynamics/MassProperties.h"
+#include "cryo/soft/SoftBodySet3.h"
 #include "cryo/world/Scene2.h"
 #include "cryo/world/Scene3.h"
 #include "support/TestFramework.h"
@@ -217,4 +218,25 @@ CRYO_TEST(DebugDraw3, JointEmitsAnchorLine)
     CRYO_CHECK(sink.lines == 1);
     CRYO_CHECK(sink.points == 2);
     CRYO_CHECK(std::fabs(static_cast<double>(sink.lastLineA[1] - sink.lastLineB[1])) > 0.5);
+}
+
+CRYO_TEST(DebugDraw3, SoftBodyEmitsLinksAndParticles)
+{
+    // 一根 6 粒子、首端钉住的绳：5 条连杆 + 6 个粒子点，换成不画软体就一条都不出。
+    Scene3 scene;
+    SoftBody3 rope = SoftBody3::makeRope(Vec3(Scalar(0), Scalar(3), Scalar(0)), Vec3(Scalar(0), Scalar(1.5),
+                                                                                   Scalar(0)),
+                                        6, Scalar(0.5), Scalar(0));
+    CRYO_REQUIRE(scene.addSoftBody(rope).index != 0xFFFFFFFFu);
+    CRYO_CHECK(scene.softBodyCount() == 1);
+
+    RecordingSink3 softSink;
+    scene.debugDraw(softSink, DebugDrawFlags::SoftBodies);
+    CRYO_CHECK(softSink.points == 6);
+    CRYO_CHECK(softSink.lines == 5);
+
+    RecordingSink3 emptySink;
+    scene.debugDraw(emptySink, DebugDrawFlags::None);
+    CRYO_CHECK(emptySink.points == 0);
+    CRYO_CHECK(emptySink.lines == 0);
 }
